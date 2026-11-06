@@ -276,6 +276,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             r.s.seed = std::stoull(v);
         }
         else if (k == "logit_bias") throw std::runtime_error(cmd + ": logit_bias is not supported");
+        else if (k == "grammar") throw std::runtime_error(cmd + ": grammar is not supported");   // #3758 (no token_mask=1)
         else if (k == "keep") r.hints.keep = field_int(cmd, k, v);
         else if (k == "ckpt") {
             if (v != "0" && v != "1") throw std::runtime_error(cmd + ": ckpt=" + v + " is not 0 or 1");

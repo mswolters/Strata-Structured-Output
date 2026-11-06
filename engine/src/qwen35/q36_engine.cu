@@ -5025,6 +5025,7 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
+        bool grammar = false;
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -5043,6 +5044,7 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "grammar") grammar = std::atoi(v) != 0;   // #3758: refused below
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -5067,6 +5069,11 @@ struct Serve {
         const std::vector<int32_t> ids = parse_ids(p);
         if (max_new < 1 || ids.empty() || (geni && emb.empty())) {
             std::printf("ERR bad request: max_new or the ids\n");
+            std::fflush(stdout);
+            return;
+        }
+        if (grammar) {   // #3758: per-step MASK lines are not honoured here (no token_mask=1 in INFO)
+            std::printf("ERR grammar=1 is not supported by this engine\n");
             std::fflush(stdout);
             return;
         }
