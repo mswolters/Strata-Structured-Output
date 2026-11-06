@@ -392,6 +392,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import grammar as grammar_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1676,7 +1677,8 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return (keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+                + grammar_api.request_key(sampling))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -2292,6 +2294,8 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if grammar_api.session_of(sampling) is not None:   # the HTTP layer keeps these on prompt-and-validate
+            raise ValueError("response_format grammar: batch slots carry no token masks")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
@@ -2925,7 +2929,13 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        # response_format grammar (serve/grammar.py): a MASK line before every token - the first right after the
+        # request, the next after each T line (below).  Batch slots, and an engine that says no token_mask=1, keep
+        # prompt-and-validate (generate_batched refuses a grammar; grammar_api.available says what the engine does).
+        gram = None if prefill_only else grammar_api.session_of(sampling)
+        first_mask = "" if gram is None else grammar_api.mask_line(gram.first_mask()) + "\n"
+        made = 0                                         # tokens of this pass (no mask after the last of max_new)
+        line = f"{head} {','.join(str(int(t)) for t in ids)}\n{first_mask}"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -2986,6 +2996,17 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     t = int(line[2:])
+                    made += 1
+                    if gram is not None:                  # the engine waits for the next step's mask: sent first
+                        nxt = gram.advance(t)
+                        if nxt is not None and not (0 < int(max_new) <= made):
+                            try:
+                                self.proc.stdin.write(grammar_api.mask_line(nxt) + "\n")
+                                self.proc.stdin.flush()
+                            except OSError:
+                                done = True
+                                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") \
+                                    from None
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
                         # here now; an engine without logprobs leaves the next line a normal one
@@ -5948,11 +5969,15 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
+        grammar_available = grammar_api.available(self)
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
-            "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+            # #3758: "grammar" when the engine masks its sampler (a request with tools, or a schema llguidance cannot
+            # compile, is still prompted and validated); the answer is validated either way, so streams stay buffered
+            "structured_output": {"formats": ["json_object", "json_schema"],
+                                  "method": "grammar" if grammar_available else "prompt_and_validate",
+                                  "constrained_decoding": grammar_available, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -6969,6 +6994,7 @@ class Service:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
+                                    grammar_api.observe(sampling, t)   # the grammar starts after this </think>
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
@@ -7077,6 +7103,7 @@ class Service:
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
                         for t in extra:
+                            grammar_api.observe(sampling, t)           # the wrap-up's </think> starts the grammar
                             n += 1
                             raw_ids.append(t)
                             thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
@@ -8982,6 +9009,12 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+            if validator is not None and not tools and not use_mcp:
+                # #3758: an engine that masks its sampler is held to the schema token by token (serve/grammar.py);
+                # the answer is still validated below.  Otherwise (or a schema llguidance cannot compile): as before.
+                gram = grammar_api.session_for(svc, req.get("response_format"), thinking)
+                if gram is not None:
+                    req = {**req, grammar_api.SAMPLING_KEY: gram}
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
@@ -9259,6 +9292,10 @@ def make_handler(svc: Service):
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
+            if validator is not None and not tools:          # #3758: as on the chat path (serve/grammar.py)
+                gram = grammar_api.session_for(svc, responses_api.text_format(req), thinking)
+                if gram is not None:
+                    req = {**req, grammar_api.SAMPLING_KEY: gram}
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 
