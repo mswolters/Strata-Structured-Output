@@ -957,6 +957,8 @@ Verifier::~Verifier() {
     if (token_mask_pin_) cudaFreeHost(token_mask_pin_);
     if (slot_mask_dev_) cudaFree(slot_mask_dev_);
     if (slot_mask_pin_) cudaFreeHost(slot_mask_pin_);
+    if (resample_mask_dev_) cudaFree(resample_mask_dev_);
+    if (resample_mask_pin_) cudaFreeHost(resample_mask_pin_);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -1274,6 +1276,44 @@ bool Verifier::set_token_mask(const uint32_t* mask, int words, std::string& err)
     if (!upload_mask(token_mask_dev_, token_mask_pin_, mask, words, err)) return false;
     token_mask_on_ = true;
     sampling_.token_mask = token_mask_dev_;
+    return true;
+#endif
+}
+
+bool Verifier::resample_row(int t, const uint32_t* mask, int words, int32_t& tok, std::string& err) {
+    if (next_ != nullptr && !last_stage()) return next_->resample_row(t, mask, words, tok, err);   // the head's stage
+#if defined(STRATA_GPU_METAL)
+    (void) t; (void) mask; (void) words; (void) tok;
+    err = "resample_row is not supported on Metal"; return false;
+#else
+    if (t < 0 || t >= last_t_ || head_logits_ == nullptr) { err = "resample_row: no such row in the last window"; return false; }
+    if (!check_token_mask(mask, words, n_vocab_, err)) return false;
+    const OnDevice on_device(device_);
+    const size_t bytes = (size_t) words * sizeof(uint32_t);
+    if (resample_mask_dev_ == nullptr) {
+        if (cudaMalloc((void**) &resample_mask_dev_, bytes) != cudaSuccess) {
+            resample_mask_dev_ = nullptr;
+            err = "cannot allocate the resample mask"; return false;
+        }
+        if (cudaHostAlloc((void**) &resample_mask_pin_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            resample_mask_pin_ = nullptr;
+            cudaFree(resample_mask_dev_);
+            resample_mask_dev_ = nullptr;
+            err = "cannot allocate the resample mask staging"; return false;
+        }
+    }
+    if (!upload_mask(resample_mask_dev_, resample_mask_pin_, mask, words, err)) return false;
+    strata::kernels::SamplerParams sp = sampling_;
+    sp.token_mask = resample_mask_dev_;
+    sp.counter = strata::kernels::grammar_resample_counter(last_pos0_ + t);
+    const int32_t* hist = hist_d_ != nullptr ? hist_d_ + (size_t) t * (size_t) hist_len_ : nullptr;
+    // one row: the same kernels as the window's T rows (each row is its own block / grid row), so a masked greedy
+    // row is the masked window's argmax; m_out_ + t was read by run() already
+    strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist,
+                                   hist != nullptr ? hist_len_ : 0, sp, m_out_ + t, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
+    tok = ((volatile int32_t*) h_out_)[t];
+    if (!strata::kernels::token_mask_allows(mask, words, tok)) { err = "resample_row: the sampler returned a masked token"; return false; }
     return true;
 #endif
 }
@@ -6230,7 +6270,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // A grammar mask (set_token_mask) samples the head here too, greedy included: the graph's recorded argmax ignores
     // it.  The one mask applies to every row; rows after a draft would need their own (not supported: no drafts).
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
-                          sampling_.token_mask != nullptr)) {
+                          sampling_.token_mask != nullptr || head_forced_)) {   // (head_forced_: grammar=2, unmasked rows)
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
@@ -8963,7 +9003,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
-                          sampling_.token_mask != nullptr)) {
+                          sampling_.token_mask != nullptr || head_forced_)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;

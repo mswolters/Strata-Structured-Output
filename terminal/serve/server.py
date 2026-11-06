@@ -1460,7 +1460,7 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            if eq and key in ("chunk", "experts_streamed", "grammar_wins", "grammar_fixed", "grammar_fixed0"):
                 try:
                     self.last[key] = int(value)
                 except ValueError:
@@ -2935,6 +2935,16 @@ class StrataEngine:
         gram = None if prefill_only else grammar_api.session_of(sampling)
         first_mask = "" if gram is None else grammar_api.mask_line(gram.first_mask()) + "\n"
         made = 0                                         # tokens of this pass (no mask after the last of max_new)
+        # grammar=2: the engine keeps its drafts and asks about each window (WIN -> KEEP), one MASK a window
+        drafts = None if gram is None or not gram.drafts else grammar_api.DraftPass(gram, int(max_new))
+
+        def grammar_send(text: str):                     # (the solo path's own stdin lines, as the MASK lines are)
+            try:
+                with self.wlock:
+                    self.proc.stdin.write(text + "\n")
+                    self.proc.stdin.flush()
+            except (OSError, AttributeError):
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n{first_mask}"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
@@ -2997,7 +3007,15 @@ class StrataEngine:
                         return
                     t = int(line[2:])
                     made += 1
-                    if gram is not None:                  # the engine waits for the next step's mask: sent first
+                    if drafts is not None:                # grammar=2: a MASK only where a window's last token is new
+                        nxt = drafts.on_token(t, made)
+                        if nxt is not None:
+                            try:
+                                grammar_send(nxt)
+                            except EngineDied:
+                                done = True
+                                raise
+                    elif gram is not None:                # the engine waits for the next step's mask: sent first
                         nxt = gram.advance(t)
                         if nxt is not None and not (0 < int(max_new) <= made):
                             try:
@@ -3018,6 +3036,19 @@ class StrataEngine:
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
                     yield t
+                elif line.startswith("WIN "):             # grammar=2: the engine waits for this window's KEEP
+                    allow = silence
+                    toks = grammar_api.parse_win(line)
+                    if drafts is None or toks is None:    # (the finally's STOP lets an engine that waits go on)
+                        raise ValueError(f"response_format grammar: unexpected engine line {line[:60]!r}")
+                    try:
+                        grammar_send(drafts.on_win(toks, made))   # answered at once, the next MASK after it
+                        nxt = drafts.after_win()
+                        if nxt is not None:
+                            grammar_send(nxt)
+                    except EngineDied:
+                        done = True
+                        raise
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -7209,6 +7240,11 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                            if isinstance(last, dict) and "grammar_wins" in last:   # grammar=2 (serve/grammar.py)
+                                print(f"[strata] grammar drafts: {last.get('drafts_accepted')} of "
+                                      f"{last.get('drafts_offered')} drafts accepted, {last['grammar_wins']} windows "
+                                      f"checked, {last.get('grammar_fixed')} cut at a refused token, "
+                                      f"{last.get('grammar_fixed0')} first rows redrawn", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "

@@ -198,10 +198,18 @@ public:
     /// through a pinned buffer on the head's stream (cs_), so it is ordered before that window's sampling.  A set mask
     /// makes run() sample the head itself (as a logit bias does), greedy requests included; masked tokens are never
     /// picked.  ONE mask for EVERY row of the window: a window with drafts (MTP, suffix lookup) would need one mask per
-    /// row (the grammar state after each draft) - not supported yet, so a grammar request must run without drafts.
+    /// row (the grammar state after each draft) - not supported, so grammar=1 runs without drafts (grammar=2 draws every row unmasked and redraws refused rows: resample_row).
     /// The final stage's device only (a layer split forwards it); CUDA / HIP only (an error on Metal).
     bool set_token_mask(const uint32_t* mask, int words, std::string& err);
     bool token_mask_set() const { return next_ != nullptr && !last_stage() ? next_->token_mask_set() : token_mask_on_; }
+    /// GRAMMAR DRAFTS (grammar=2, #3758): on, run() samples the head itself for every request (greedy included, as a
+    /// set mask does: the same argmax kernel the masked path uses) and keeps no mask on the window - every row is
+    /// drawn unmasked; the engine checks the rows and calls resample_row for a refused one.  Off: as before.
+    void set_head_sampling_forced(bool on) { head_forced_ = on; if (next_) next_->set_head_sampling_forced(on); }
+    /// Row t of the LAST run() drawn again with `mask` (host, `words` uint32, as set_token_mask) from that window's
+    /// saved head logits, with the row's penalty history and counter grammar_resample_counter(pos0 + t); the window's
+    /// own token mask is left as it was.  -> `tok`.  Before the window's commit (the logits stay until the next run).
+    bool resample_row(int t, const uint32_t* mask, int words, int32_t& tok, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -730,6 +738,9 @@ private:
     uint32_t* token_mask_dev_ = nullptr;
     uint32_t* token_mask_pin_ = nullptr;
     bool token_mask_on_ = false;
+    bool head_forced_ = false;           ///< set_head_sampling_forced (grammar=2)
+    uint32_t* resample_mask_dev_ = nullptr;   ///< resample_row's mask (its own: the window's stays) and staging
+    uint32_t* resample_mask_pin_ = nullptr;
     uint32_t* slot_mask_dev_ = nullptr;
     uint32_t* slot_mask_pin_ = nullptr;
     int slot_mask_cap_ = 0;

@@ -18,6 +18,28 @@ The wire protocol is in the first block below and nowhere else, so it is easy to
   * a request the server ends (a stop string, a client that left) gets STOP as before, also while the engine waits
     for a mask.
 
+Grammar drafts (`grammar=2`, when INFO also says `token_mask_drafts=1`; STRATA_GRAMMAR_DRAFTS=0 on the server keeps
+`grammar=1`): the engine keeps its drafts (MTP, lookup).  Every row of a window is drawn WITHOUT a mask.
+
+  * the server sends one `MASK <hex>` per WINDOW (not per token): the first right after the GEN line, the next once
+    the window's last token is known (see below).  The engine checks the window's row 0 against it and draws row 0
+    again with it when it refuses the token;
+  * a window that would keep more than one token prints `WIN <n> <t0> <t1> ... <t(n-1)>`: the n tokens it would
+    emit (the drafts' accept rule and the stop / max_new bound already applied) and waits for one answer:
+      - `KEEP <n>`: every token is valid; the server then sends the next window's MASK (unless the reply ends at
+        these tokens: a stop token, or max_new reached);
+      - `KEEP <k> <hex>` (k < n): token k is the first the grammar refuses.  The engine keeps tokens < k, draws row k
+        again from its saved logits with this mask (the state after tokens < k) and drops the rows after k.  The server
+        sends the next MASK after the `T` line of that new token k;
+    the window's `T` lines follow the answer as before.  A window of one token prints no WIN: the server sends the
+    next MASK after its `T` line, as with grammar=1;
+  * a WIN the server never answers (STRATA_GRAMMAR_MASK_TIMEOUT_S, 60 s), a malformed KEEP or a bad mask end the
+    request with `ERR grammar: ...`; a STOP while the engine waits for KEEP keeps row 0 and ends the request (cancel).
+  The redraw uses its own Philox counter (position | 2^60), so a seed gives the same text whatever the windows were.
+  Greedy is exact (the masked argmax).  Sampled requests: a valid token is the filtered (top_k / top_p / min_p)
+  UNMASKED distribution's draw, a refused one is redrawn from the filtered MASKED distribution - the masked
+  distribution exactly when the filters keep every valid token with mass (temperature alone), else close to it.
+
 Thinking is not constrained: while the model thinks every token is allowed, and the grammar starts after the token
 that ends the thinking (`</think>`, one token).  A thinking model whose tokenizer has no single `</think>` token is
 left on prompt-and-validate.
@@ -25,6 +47,7 @@ left on prompt-and-validate.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections import OrderedDict
 
@@ -34,28 +57,97 @@ REQUEST_KEY = " grammar=1"         # on the GEN line of a grammar request
 SAMPLING_KEY = "_strata_grammar"   # where the request's GrammarSession rides in the sampling dict (never sent)
 
 
+INFO_DRAFTS_FLAG = "token_mask_drafts"   # INFO token_mask_drafts=1: the engine also speaks grammar=2 (WIN / KEEP)
+REQUEST_KEY_DRAFTS = " grammar=2"
+DRAFTS_ENV = "STRATA_GRAMMAR_DRAFTS"     # "0": grammar=1 (one token a window) even where grammar=2 is possible
+
+
 def mask_line(mask: bytes) -> str:
     """The stdin line that carries one step's mask (no newline)."""
     return "MASK " + mask.hex()
 
 
-def engine_can_mask(engine) -> bool:
+def keep_line(n: int, mask: bytes | None = None) -> str:
+    """grammar=2: the answer to a WIN line (no newline): keep all n tokens, or keep n and redraw row n with `mask`."""
+    return f"KEEP {int(n)}" if mask is None else f"KEEP {int(n)} {mask.hex()}"
+
+
+def parse_win(line: str) -> list[int] | None:
+    """`WIN <n> <t0> ... <t(n-1)>` -> the n tokens; None when the line is not that (n >= 1, n ids, all >= 0)."""
+    f = line.split()
+    if len(f) < 3 or f[0] != "WIN" or not all(x.isdigit() for x in f[1:]):
+        return None
+    ids = [int(x) for x in f[2:]]
+    return ids if len(ids) == int(f[1]) else None
+
+
+def engine_can_mask(engine, flag: str = INFO_FLAG) -> bool:
     """The engine reads masks, and runs this request on its one-at-a-time GEN path (batch slots and the DeepSeek
     engine's several conversations carry no MASK lines: those keep prompt-and-validate)."""
     if engine is None or getattr(engine, "split_engine", False):
         return False
-    if (getattr(engine, "info", None) or {}).get(INFO_FLAG) != 1:
+    if (getattr(engine, "info", None) or {}).get(flag) != 1:
         return False
     for e in getattr(engine, "engines", None) or [engine]:        # a ReplicaEngine: every replica
         if int(getattr(e, "batch", 0) or 0) or int(getattr(e, "multi", 0) or 0):
             return False
-        if (getattr(e, "info", None) or {}).get(INFO_FLAG) != 1:
+        if (getattr(e, "info", None) or {}).get(flag) != 1:
             return False
     return True
 
 
+def engine_can_draft(engine) -> bool:
+    """grammar=2 for this engine: it says token_mask_drafts=1 (every replica) and STRATA_GRAMMAR_DRAFTS is not 0."""
+    return os.environ.get(DRAFTS_ENV, "1").strip() != "0" and engine_can_mask(engine, INFO_DRAFTS_FLAG)
+
+
 def request_key(sampling: dict) -> str:
-    return REQUEST_KEY if isinstance((sampling or {}).get(SAMPLING_KEY), GrammarSession) else ""
+    g = (sampling or {}).get(SAMPLING_KEY)
+    if not isinstance(g, GrammarSession):
+        return ""
+    return REQUEST_KEY_DRAFTS if g.drafts else REQUEST_KEY
+
+
+class DraftPass:
+    """grammar=2: one pass's (one GEN line's) WIN / KEEP / MASK sequence for the engine reader in serve/server.py.
+    `on_win(tokens, made)` -> the KEEP line, answered at once; then `after_win(made)` -> the next window's MASK line or
+    None; `on_token(t, made)` for every `T` line -> a MASK line to send or None.  `made`: the pass's tokens so far
+    (T lines read, this one included); `max_new` 0 = no limit."""
+
+    def __init__(self, session, max_new: int):
+        self.g = session
+        self.max_new = int(max_new)
+        self.passing = 0           # T lines still to come whose tokens on_win already took
+        self.next_mask = None      # after_win's MASK (all tokens valid and the reply goes on)
+        self.wins = self.cut = 0   # WIN lines, and those cut at a refused token (for the log / tests)
+
+    def _limit(self, made: int) -> bool:
+        return 0 < self.max_new <= made
+
+    def on_win(self, tokens, made: int) -> str:
+        self.wins += 1
+        k, mask, ended = self.g.walk(tokens)
+        if mask is not None:                       # row k redrawn by the engine: its T line says what it became
+            self.cut += 1
+            self.passing, self.next_mask = k, None
+            return keep_line(k, mask)
+        self.passing = len(tokens)
+        self.next_mask = None if ended or self._limit(made + len(tokens)) else True
+        return keep_line(len(tokens))
+
+    def after_win(self):
+        if self.next_mask is None:
+            return None
+        self.next_mask = None
+        nxt = self.g.first_mask()
+        return None if nxt is None else mask_line(nxt)
+
+    def on_token(self, t: int, made: int):
+        if self.passing > 0:                       # taken by on_win already (its MASK went with the answer)
+            self.passing -= 1
+            return None
+        nxt = self.g.advance(t)                    # a one-token window, or the redrawn row of a cut one
+        return None if nxt is None or self._limit(made) else mask_line(nxt)
 
 
 def session_of(sampling: dict):
@@ -219,8 +311,9 @@ class GrammarSession:
     first token.  A matcher that reaches a dead end (it refused a token, or allows nothing) is not an error here: the
     next masks allow only the end tokens, the reply ends, and the validation after it reports the failure."""
 
-    def __init__(self, matcher, n_vocab: int, stop_ids, gate: int | None = None):
+    def __init__(self, matcher, n_vocab: int, stop_ids, gate: int | None = None, drafts: bool = False):
         self.m = matcher
+        self.drafts = bool(drafts)         # grammar=2: the engine keeps its drafts, the server checks them (walk)
         self.n_vocab = int(n_vocab)
         self.n_bytes = 4 * ((self.n_vocab + 31) // 32)
         self.stop_ids = frozenset(int(s) for s in stop_ids)
@@ -231,12 +324,14 @@ class GrammarSession:
         self.steps = 0                     # masks computed while constrained
         self._all = _all_allowed(self.n_vocab)
         self._ends = _only(self.n_vocab, self.stop_ids)
+        self._cache = None                 # the current state's mask (walk reads it; a token taken clears it)
 
     def first_mask(self) -> bytes:
         return self._mask()
 
     def advance(self, t: int):
         t = int(t)
+        self._cache = None
         if self.free:
             if t in self.stop_ids:
                 return None                # the reply ended inside its thinking (a later pass may continue it)
@@ -252,6 +347,35 @@ class GrammarSession:
             self._dead(f"the matcher refused token {t}: {self.m.get_error()}")
         return self._mask()
 
+    def walk(self, tokens):
+        """grammar=2: take a window's tokens in order while the grammar allows them -> (k, mask, ended).  mask None:
+        all were taken (`ended`: the reply ends at them - a stop token, also one inside the thinking).  Else token k is
+        the first the grammar refuses: tokens < k are taken, the session is in the state after them and `mask` is that
+        state's mask (what the engine redraws row k with).  The thinking is not checked: every token is allowed there,
+        and the grammar starts after the gate token, inside the window as well."""
+        for i, t in enumerate(int(x) for x in tokens):
+            if self.free:
+                if t in self.stop_ids:
+                    return i + 1, None, True       # the reply ended inside its thinking
+                if t == self.gate:
+                    self.free = False
+                continue
+            if self.done:                          # (an engine goes on after the end: only the end tokens)
+                return i, self._ends, False
+            # the MASK decides, not what the matcher would consume: llguidance's masks allow only the canonical
+            # tokenization of forced text (`{"`, not `{` then `"`), its consume_token takes either (seen with
+            # llguidance 1.9.1 on serve/test_grammar.py's vocabulary) - and grammar=1 draws from the mask
+            mask = self._mask()
+            if not (0 <= t < self.n_vocab and (mask[t >> 3] >> (t & 7)) & 1):
+                return i, mask, False
+            if t in self.stop_ids:                 # (a dead end's mask holds only the end tokens)
+                self.done = True
+                return i + 1, None, True
+            self._cache = None
+            if not self.m.consume_token(t):        # (not seen: a token of the mask is consumable)
+                self._dead(f"the matcher refused token {t}: {self.m.get_error()}")
+        return len(tokens), None, False
+
     def _dead(self, why: str) -> None:
         if self.error is None:
             self.error = why
@@ -262,6 +386,8 @@ class GrammarSession:
             return self._all
         if self.error is not None:
             return self._ends
+        if self._cache is not None:
+            return self._cache
         self.steps += 1
         if self.m.is_error():
             self._dead(self.m.get_error() or "matcher error")
@@ -276,7 +402,8 @@ class GrammarSession:
         if not any(mask):
             self._dead("no token can continue the answer")
             return self._ends
-        return _clip(mask, self.n_vocab)
+        self._cache = _clip(mask, self.n_vocab)
+        return self._cache
 
     def accepting(self) -> bool:
         return not self.free and self.error is None and self.m.is_accepting()
@@ -350,4 +477,4 @@ def session_for(svc, response_format, thinking: bool):
         print(f"[strata] response_format: llguidance cannot constrain this schema ({e}); the answer is prompted "
               "and validated instead", flush=True)
         return None
-    return GrammarSession(matcher, n_vocab, svc.stop_ids, gate=gate)
+    return GrammarSession(matcher, n_vocab, svc.stop_ids, gate=gate, drafts=engine_can_draft(engine))

@@ -39,6 +39,17 @@ struct SamplerParams {
 // The 32-bit words a token mask over `n_vocab` tokens holds (bit v of word v / 32 = token v).
 inline int token_mask_words(int n_vocab) { return n_vocab > 0 ? (n_vocab + 31) / 32 : 0; }
 
+// Grammar drafts (grammar=2, #3758): a row is first drawn WITHOUT the mask (Philox(seed, position), as every row);
+// a token the grammar refuses is drawn again from the masked row with this counter, so the second draw is
+// independent of the first.  (Reusing the first counter is biased: given that the first draw fell on a refused
+// token, its uniform is no longer uniform.)  Keyed by the position only: the text a seed gives does not depend on
+// how the decode cut it into windows.  Bit 60 is not used by the verifier's other draws (spec_prob.hpp: 61-63).
+inline constexpr uint64_t kGrammarResampleCtr = 1ull << 60;
+inline uint64_t grammar_resample_counter(int64_t position) { return (uint64_t) position | kGrammarResampleCtr; }
+inline bool token_mask_allows(const uint32_t* mask, int words, int32_t v) {
+    return mask != nullptr && v >= 0 && (v >> 5) < words && ((mask[v >> 5] >> (v & 31)) & 1u) != 0u;
+}
+
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
 // **`logits` AND `out` ARE DEVICE POINTERS.**  This is a CUDA kernel launch, not a host function, and nothing

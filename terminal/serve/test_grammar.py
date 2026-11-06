@@ -105,24 +105,115 @@ def allowed_of(hexs):
         return None, 'padding'
     ids = [i for i in range(n_vocab) if bits >> i & 1]
     return (ids, None) if ids else (None, 'empty')
-print('INFO logit_bias=1' + (' token_mask=1' if cfg['mask'] else ''), flush=True)
+def emit(t):
+    note(kind='token', t=t)
+    print('T %d' % t, flush=True)
+def drafts(plan, max_new, rng):
+    """grammar=2: windows of plan['win'] rows drawn WITHOUT a mask (the plan's wish by stream position, then the
+    preferred / random tokens), row 0 checked against the window's MASK (skip_row0_check: not), WIN / KEEP when more
+    than one row would be kept.  inject {pos: token}: that position's unmasked draw; rogue: the token at that
+    position, whatever the masks say.  -> the finish, or None after an ERR."""
+    wish, n, W = list(plan['wish']), 0, int(plan.get('win', 3))
+    inject = {int(k): v for k, v in plan.get('inject', {}).items()}
+    rogue = plan.get('rogue')
+    pref, close = plan.get('prefer', []), plan.get('close', 0.6)
+    def unmasked(pos):
+        if pos in inject:
+            return inject.pop(pos)
+        if pos < len(wish):
+            return wish[pos]
+        return pref[0] if pref and rng.random() < close else rng.randrange(n_vocab)
+    def masked(pos, allowed):
+        nonlocal wish
+        if pos < len(wish) and wish[pos] in allowed:
+            return wish[pos]
+        del wish[pos:]                                # diverged from the wish
+        p = [x for x in pref if x in allowed]
+        return p[0] if p and rng.random() < close else rng.choice(sorted(allowed))
+    while n < max_new:
+        m = lines.get()
+        if m == 'STOP':
+            return 'cancel', n
+        if not m.startswith('MASK '):
+            note(kind='not_mask', line=m[:40]); print('ERR expected MASK', flush=True); return None, n
+        ids, bad = allowed_of(m[5:])
+        if bad:
+            note(kind='bad_mask', why=bad); print('ERR malformed mask: ' + bad, flush=True); return None, n
+        allowed = set(ids)
+        note(kind='mask', n=n, count=len(ids), all=len(ids) == n_vocab)
+        cands = []
+        for r in range(min(W, max_new - n)):
+            pos = n + r
+            if rogue is not None and pos == rogue['at']:
+                t = rogue['token']
+            else:
+                t = unmasked(pos)
+                if r == 0 and not plan.get('skip_row0_check') and t not in allowed:
+                    t = masked(pos, allowed)
+                    note(kind='fix0', t=t)
+            cands.append(t)
+            if t in stops:
+                break
+        if len(cands) > 1:
+            note(kind='win', n=len(cands), toks=cands)
+            print('WIN %d %s' % (len(cands), ' '.join(str(x) for x in cands)), flush=True)
+            k = lines.get()
+            if k == 'STOP':
+                emit(cands[0])
+                return 'cancel', n + 1
+            f = k.split(' ')
+            if f[0] != 'KEEP' or len(f) not in (2, 3) or not f[1].isdigit():
+                note(kind='not_keep', line=k[:40]); print('ERR expected KEEP', flush=True); return None, n
+            kk = int(f[1])
+            if len(f) == 2:
+                if kk != len(cands):
+                    note(kind='bad_keep', line=k[:40]); print('ERR bad KEEP', flush=True); return None, n
+                note(kind='keep', k=kk, all=True)
+            else:
+                ids2, bad2 = allowed_of(f[2])
+                if bad2 or kk >= len(cands):
+                    note(kind='bad_keep', line=k[:40]); print('ERR bad KEEP', flush=True); return None, n
+                al2 = set(ids2)
+                note(kind='keep', k=kk, all=False, refused=cands[kk])
+                if rogue is not None and n + kk == rogue['at']:
+                    r = rogue['token']
+                else:
+                    r = masked(n + kk, al2)
+                    if r not in al2:
+                        note(kind='outside_mask', t=r)
+                cands = cands[:kk] + [r]
+        elif cands and cands[0] not in allowed and rogue is None and not plan.get('skip_row0_check'):
+            note(kind='outside_mask', t=cands[0])
+        for t in cands:
+            n += 1
+            emit(t)
+            if t in stops:
+                return 'stop', n
+    return 'length', n
+print('INFO logit_bias=1' + (' token_mask=1' if cfg['mask'] else '') +
+      (' token_mask_drafts=1' if cfg.get('drafts') else ''), flush=True)
 print('READY 16384 stop', flush=True)
 req = 0
 while True:
     line = lines.get()
     if line == 'QUIT':
         break
-    if line.startswith('MASK'):
-        note(kind='stray_mask'); continue
+    if line.startswith('MASK') or line.startswith('KEEP'):
+        note(kind='stray_mask', line=line[:12]); continue
     if not line.startswith('GEN '):
         continue
     fields = line.split(' ')
     grammar = 'grammar=1' in fields
     plan = cfg['plans'][min(req, len(cfg['plans']) - 1)]
     req += 1
-    note(kind='gen', grammar=grammar, req=req)
+    note(kind='gen', grammar=grammar or 'grammar=2' in fields, drafts='grammar=2' in fields, req=req)
     max_new, wish, n = int(fields[1]), list(plan['wish']), 0
     rng = random.Random(plan.get('seed', 0))
+    if 'grammar=2' in fields:
+        finish, n = drafts(plan, max_new, rng)
+        if finish is not None:
+            print('DONE %d 10 1 1 %s 0 0 0 0 0 0 0 0 0 0 0 grammar_wins=0' % (n, finish), flush=True)
+        continue
     finish = 'length'
     while n < max_new:
         if grammar:
@@ -186,12 +277,15 @@ class GrammarProtocol(unittest.TestCase):
     def setUp(self):
         self.tok = MergedTokenizer()
 
-    def start(self, plans, mask=True, batch=0):
+    DRAFTS = False                         # the stand-in engine says token_mask_drafts=1 (grammar=2)
+
+    def start(self, plans, mask=True, batch=0, drafts=None):
         self.dir = tempfile.TemporaryDirectory()
         root = Path(self.dir.name)
         self.log = root / "log.jsonl"
         stops = sorted(server.end_token_ids(self.tok))
-        cfg = {"n_vocab": len(self.tok.tokens), "stops": stops, "mask": mask, "plans": plans, "pad": N_PAD}
+        cfg = {"n_vocab": len(self.tok.tokens), "stops": stops, "mask": mask, "plans": plans, "pad": N_PAD,
+               "drafts": self.DRAFTS if drafts is None else drafts}
         (root / "cfg.json").write_text(json.dumps(cfg))
         (root / "engine.py").write_text(FAKE)
         real = server.subprocess.Popen
@@ -383,6 +477,207 @@ class GrammarProtocol(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE, "llguidance and jsonschema are not installed")
+class GrammarDrafts(GrammarProtocol):
+    """grammar=2 (INFO token_mask_drafts=1): the tests above again with an engine that keeps its drafts (windows of
+    three rows drawn without a mask, WIN / KEEP), and the cases of a window: all valid, refused at row 0 / 1 / the
+    last row, a stop token inside a window, the thinking, max_tokens, a dead end, the old path on request."""
+    DRAFTS = True
+
+    def check_protocol(self, events, grammar_on=True):
+        kinds = [e["kind"] for e in events]
+        for bad in ("stray_mask", "bad_mask", "not_mask", "outside_mask", "not_keep", "bad_keep"):
+            self.assertNotIn(bad, kinds)
+        if not grammar_on:
+            self.assertNotIn("mask", kinds)
+            self.assertNotIn("win", kinds)
+            return
+        gens = [i for i, k in enumerate(kinds) if k == "gen"]
+        for start, end in zip(gens, gens[1:] + [len(kinds)]):
+            seq = [e for e in events[start + 1:end] if e["kind"] in ("mask", "win", "keep", "token", "fix0")]
+            self.assertTrue(events[start]["drafts"])
+            i = 0
+            while i < len(seq):
+                # one window: its MASK, maybe the row-0 redraw, then one token or WIN / KEEP / its tokens
+                self.assertEqual(seq[i]["kind"], "mask", seq[i:i + 3])
+                i += 1
+                if i < len(seq) and seq[i]["kind"] == "fix0":
+                    i += 1
+                if i < len(seq) and seq[i]["kind"] == "win":
+                    self.assertEqual(seq[i + 1]["kind"], "keep")
+                    want = seq[i + 1]["k"] + (0 if seq[i + 1]["all"] else 1)
+                    i += 2
+                    got = 0
+                    while i < len(seq) and seq[i]["kind"] == "token":
+                        got += 1
+                        i += 1
+                    self.assertEqual(got, want)
+                else:
+                    self.assertEqual(seq[i]["kind"], "token")
+                    i += 1
+
+    def wins(self, events):
+        return [e for e in events if e["kind"] in ("win", "keep")]
+
+    def cuts(self, events):
+        return [e for e in events if e["kind"] == "keep" and not e["all"]]
+
+    def again(self):
+        """A second request: a MASK or KEEP the server sent after the first one ended reaches the engine first."""
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+
+    def right(self, **kw):
+        return [self.plan(RIGHT + "<|im_end|>", **kw), self.plan(RIGHT + "<|im_end|>")]
+
+    # the inherited ones that count masks per token or need one-token windows
+    def test_thinking_is_not_constrained(self):
+        text = "Let me think: x{[ a person.</think>\n\n" + RIGHT + "<|im_end|>"
+        think = len(self.tok.greedy(b"Let me think: x{[ a person.")) + 1
+        win = next(w for w in (4, 5, 3) if (think - 1) % w != w - 1)   # the </think> inside a window, not its end
+        self.start([self.plan(text, win=win)])
+        code, reply = self.chat(reasoning_effort="high")
+        self.assertEqual(code, 200, reply)
+        msg = reply["choices"][0]["message"]
+        self.assertEqual(json.loads(msg["content"]), json.loads(RIGHT))
+        self.assertIn("Let me think", msg.get("reasoning_content") or "")
+        ev = self.events()
+        self.check_protocol(ev)
+        self.assertEqual(self.cuts(ev), [])                 # nothing refused: the thinking is not checked
+        masks = [e for e in ev if e["kind"] == "mask"]
+        self.assertTrue(masks[0]["all"])
+        for m in masks:                                     # a window's mask: all-allowed only inside the thinking
+            self.assertEqual(m["all"], m["n"] < think, m)
+        gate = self.tok.encode("</think>")[0]
+        crossing = [e for e in ev if e["kind"] == "win" and gate in e["toks"] and e["toks"][-1] != gate]
+        self.assertTrue(crossing, "a window with the </think> inside it")
+
+    def test_a_dead_end_ends_the_reply_cleanly(self):
+        # one-token windows (no WIN): the rogue token reaches the matcher through its T line, as with grammar=1
+        x = self.tok.greedy(b"x")[0]
+        self.start([self.plan(RIGHT, rogue={"at": 1, "token": x}, win=1), self.plan(RIGHT + "<|im_end|>")])
+        code, reply = self.chat()
+        self.assertEqual(code, 502, reply)
+        self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        tokens = [e["t"] for e in self.events() if e["kind"] == "token"]
+        self.assertIn(tokens[2], server.end_token_ids(self.tok))
+        self.again()
+        self.assertTrue(self.engine.alive())
+
+    # the cases of a window
+    def test_all_valid_windows(self):
+        self.start(self.right(win=4))
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        self.again()
+        ev = self.events()
+        self.check_protocol(ev)
+        self.assertTrue(self.wins(ev))
+        self.assertEqual(self.cuts(ev), [])
+        self.assertNotIn("fix0", [e["kind"] for e in ev])
+        n = len(self.tok.encode(RIGHT + "<|im_end|>", parse_special=True))
+        first = ev[:[i for i, e in enumerate(ev) if e["kind"] == "gen"][1]]
+        self.assertEqual(len([e for e in first if e["kind"] == "mask"]), -(-n // 4))   # one MASK a window
+
+    def cut_at(self, pos, **kw):
+        x = self.tok.greedy(b"x")[0]
+        self.start(self.right(win=4, inject={str(pos): x}, **kw))
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))   # the redraw took the right token
+        self.again()
+        ev = self.events()
+        self.check_protocol(ev)
+        cuts = self.cuts(ev)
+        self.assertEqual([(c["k"], c["refused"]) for c in cuts], [(pos % 4, x)])
+        return ev
+
+    def test_refused_at_row_1(self):
+        self.cut_at(1)
+
+    def test_refused_at_the_last_row(self):
+        self.cut_at(3)
+
+    def test_refused_at_a_later_window(self):
+        self.cut_at(6)
+
+    def test_refused_at_row_0(self):
+        # an engine that does not check row 0 itself: the server cuts at k = 0, a masked redraw of row 0 alone
+        ev = self.cut_at(0, skip_row0_check=True)
+        keep = self.cuts(ev)[0]
+        tokens_after = ev[ev.index(keep) + 1:]
+        self.assertEqual(tokens_after[0]["kind"], "token")
+        self.assertNotEqual(tokens_after[1]["kind"], "token")   # one token from that window
+
+    def test_row_0_redrawn_by_the_engine(self):
+        x = self.tok.greedy(b"x")[0]
+        self.start(self.right(win=4, inject={"0": x}))
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+        ev = self.events()
+        self.check_protocol(ev)
+        self.assertIn("fix0", [e["kind"] for e in ev])
+        self.assertEqual(self.cuts(ev), [])
+
+    def test_stop_token_inside_a_window(self):
+        # RIGHT is 25 tokens here: the end token is row 1 of the 7th window of four; nothing is sent after it
+        n = len(self.tok.encode(RIGHT, parse_special=True))
+        self.assertNotEqual(n % 4, 3)
+        self.start(self.right(win=4))
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        self.again()
+        ev = self.events()
+        self.check_protocol(ev)
+        last_win = [e for e in ev[:[i for i, e in enumerate(ev) if e["kind"] == "gen"][1]] if e["kind"] == "win"][-1]
+        self.assertIn(last_win["toks"][-1], server.end_token_ids(self.tok))
+
+    def test_a_stop_token_too_early_is_refused(self):
+        end = sorted(server.end_token_ids(self.tok))[0]
+        self.start(self.right(win=4, inject={"5": end}))
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+        self.again()
+        ev = self.events()
+        self.check_protocol(ev)
+        self.assertEqual([(c["k"], c["refused"]) for c in self.cuts(ev)], [(1, end)])
+
+    def test_max_tokens_inside_a_window(self):
+        self.start([self.plan(RIGHT, win=4), self.plan(RIGHT + "<|im_end|>")])
+        code, reply = self.chat(max_tokens=7)
+        self.assertEqual(code, 502, reply)                  # a cut answer: not valid JSON
+        self.again()                                        # and the engine is in step: no MASK after token 7
+        ev = self.events()
+        self.check_protocol(ev)
+        first = ev[:[i for i, e in enumerate(ev) if e["kind"] == "gen"][1]]
+        self.assertEqual(len([e for e in first if e["kind"] == "token"]), 7)
+        self.assertEqual(len([e for e in first if e["kind"] == "mask"]), 2)
+
+    def test_the_old_path_on_request(self):
+        self.start(self.right(win=4))
+        with mock.patch.dict(grammar.os.environ, {grammar.DRAFTS_ENV: "0"}):
+            code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        ev = self.events()
+        self.assertTrue(ev[0]["grammar"])
+        self.assertFalse(ev[0]["drafts"])
+        GrammarProtocol.check_protocol(self, ev)            # one MASK per token
+
+    def test_an_engine_without_drafts_gets_grammar_1(self):
+        self.start(self.right(win=4), drafts=False)
+        code, reply = self.chat()
+        self.assertEqual(code, 200, reply)
+        ev = self.events()
+        self.assertTrue(ev[0]["grammar"])
+        self.assertFalse(ev[0]["drafts"])
+        GrammarProtocol.check_protocol(self, ev)
+
+
+@unittest.skipUnless(HAVE, "llguidance and jsonschema are not installed")
 class GrammarSessionUnit(unittest.TestCase):
     def setUp(self):
         self.tok = MergedTokenizer()
@@ -468,6 +763,97 @@ class GrammarSessionUnit(unittest.TestCase):
         self.assertFalse(s.done)
         masked = self.allowed(s.advance(gate))
         self.assertLess(len(masked), 20)
+
+    def test_walk_is_the_masks_rule(self):
+        """walk(tokens) takes tokens while each is in the mask of its state, the same masks advance() gives one by
+        one - not what the matcher would consume (llguidance takes `{` then `"` where its mask allows only `{"`)."""
+        import random
+        rng = random.Random(5)
+        # a state where the matcher would consume a token its mask refuses (found by a walk; seed 5 finds some)
+        found = 0
+        for trial in range(3):
+            s = self.session(PERSON)
+            for step in range(40):
+                mask = self.allowed(s.first_mask())
+                odd = [t for t in range(self.n) if t not in mask and t not in self.stops
+                       and s.m.deep_copy().try_consume_tokens([t]) == 1]
+                if odd:
+                    probe = self.session(PERSON)
+                    probe.m = s.m.deep_copy()
+                    self.assertEqual(probe.walk([odd[0]])[0], 0, self.tok.decode([odd[0]]))
+                    found += 1
+                ok = sorted(mask)
+                t = rng.choice(ok)
+                if t in self.stops or s.advance(t) is None:
+                    break
+        self.assertGreater(found, 0, "no state where consume and mask differ: the case is not exercised")
+        for trial in range(40):
+            ref, s = self.session(PERSON), self.session(PERSON)
+            toks, k_want, alive = [], None, True
+            for i in range(rng.randint(1, 8)):
+                mask = self.allowed(ref.first_mask())
+                ok = sorted(mask)
+                t = rng.choice(ok) if rng.random() < 0.85 or not alive else rng.randrange(self.n)
+                toks.append(t)
+                if alive and t not in mask:
+                    k_want, alive = i, False
+                elif alive:
+                    if ref.advance(t) is None:
+                        break
+            k, mask, ended = s.walk(toks)
+            if k_want is None:
+                self.assertEqual((k, mask), (len(toks), None), toks)
+                self.assertEqual(s.first_mask() if not ended else None, ref.first_mask() if not ended else None)
+            else:
+                self.assertEqual(k, k_want, toks)
+                self.assertEqual(mask, ref.first_mask())     # the state after the tokens before k
+                self.assertNotIn(toks[k], self.allowed(mask))
+
+    def test_walk_stop_tokens_and_thinking(self):
+        end = min(self.stops)
+        s = self.session(PERSON)
+        toks = self.tok.greedy(RIGHT.encode())
+        k, mask, ended = s.walk(toks[:3] + [end])           # an end before the answer is complete: refused
+        self.assertEqual((k, ended), (3, False))
+        self.assertNotIn(end, self.allowed(mask))
+        k, mask, ended = s.walk(toks[3:] + [end, ord("x")])  # complete: the end is taken, the walk stops there
+        self.assertEqual((k, mask, ended), (len(toks) - 3 + 1, None, True))
+        self.assertTrue(s.done)
+        gate = self.tok.encode("</think>")[0]
+        s = self.session(PERSON, gate=gate)
+        k, mask, ended = s.walk([ord("x"), ord("}"), gate] + toks[:2])
+        self.assertEqual((k, mask, ended), (5, None, False))
+        self.assertFalse(s.free)
+        s = self.session(PERSON, gate=gate)
+        self.assertEqual(s.walk([ord("x"), end, ord("y")]), (2, None, True))   # ended inside the thinking
+        s = self.session(PERSON, gate=gate)
+        k, mask, ended = s.walk([ord("x"), gate, ord("x")])  # refused right after the gate
+        self.assertEqual((k, ended), (2, False))
+        self.assertLess(len(self.allowed(mask)), 20)
+
+    def test_draft_pass_lines(self):
+        s = self.session(PERSON)
+        s.drafts = True
+        self.assertEqual(server.StrataEngine.sampling_keys({grammar.SAMPLING_KEY: s}), " grammar=2")
+        toks = self.tok.greedy(RIGHT.encode())
+        dp = grammar.DraftPass(s, 0)
+        self.assertEqual(dp.on_win(toks[:3], 0), "KEEP 3")
+        self.assertTrue(dp.after_win().startswith("MASK "))
+        for i, t in enumerate(toks[:3]):
+            self.assertIsNone(dp.on_token(t, i + 1))          # taken by the WIN already
+        line = dp.on_win([toks[3], ord("\n"), toks[5]], 3)   # (a raw newline inside a JSON string)
+        self.assertTrue(line.startswith("KEEP 1 "))
+        self.assertEqual(len(line), len("KEEP 1 ") + 8 * ((self.n + 31) // 32))
+        self.assertIsNone(dp.after_win())                    # the next MASK waits for the redrawn token
+        self.assertIsNone(dp.on_token(toks[3], 4))
+        self.assertTrue(dp.on_token(toks[4], 5).startswith("MASK "))
+        self.assertTrue(dp.on_token(toks[5], 6).startswith("MASK "))   # a one-token window (no WIN)
+        dp = grammar.DraftPass(self.session(PERSON), 3)      # max_new 3: no MASK after the third token
+        self.assertEqual(dp.on_win(toks[:3], 0), "KEEP 3")
+        self.assertIsNone(dp.after_win())
+        self.assertEqual(grammar.parse_win("WIN 2 5 7"), [5, 7])
+        for bad in ("WIN 3 5 7", "WIN", "WIN 1", "WIN 1 -5", "WINX 1 5"):
+            self.assertIsNone(grammar.parse_win(bad), bad)
 
     def test_dead_end(self):
         s = self.session(PERSON)

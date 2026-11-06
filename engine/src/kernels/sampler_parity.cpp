@@ -690,6 +690,76 @@ int main(int argc, char** argv) {
             mbad += !gok;
             cudaFree(dm);
         }
+        // (e) grammar drafts (grammar=2): draw the row WITHOUT the mask (counter c), keep the token when the mask allows
+        // it, else draw again WITH the mask at grammar_resample_counter.  With temperature only (no top_k / top_p /
+        // min_p truncation: the engine's 64-candidate cap holds every token with mass here) the result must be the
+        // masked distribution, within 5 sigma per token; refused tokens carry most of the mass and sit between the
+        // allowed ones in the order, so a scheme that reused the first counter would show (printed, not judged).
+        // Greedy: the unmasked argmax when allowed, else the masked argmax == the masked call's argmax.
+        {
+            const int nv = 248320, T = 64, calls = 300;
+            const int ids[7] = {150001, 248319, 12345, 7, 99, 4100, 77777};
+            const float lg[7] = {2.5f, 2.0f, 1.5f, 1.0f, 0.8f, 0.5f, 0.0f};
+            const bool ok_id[7] = {false, true, false, true, false, true, true};
+            std::vector<float> row((size_t) nv, -40.0f), l;
+            std::vector<char> allow((size_t) nv, 0);
+            for (int i = 0; i < 7; ++i) { row[(size_t) ids[i]] = lg[i]; allow[(size_t) ids[i]] = ok_id[i] ? 1 : 0; }
+            l.reserve((size_t) nv * T);
+            for (int t = 0; t < T; ++t) l.insert(l.end(), row.begin(), row.end());
+            DeviceRows rows(l, T, {}, 0);
+            const auto words = bits_of(allow);
+            uint32_t* dm = upload(words);
+            for (float temp : {1.0f, 0.6f}) for (bool gum : {false, true}) for (bool reuse : {false, true}) {
+                strata::kernels::SamplerParams p;
+                p.top_k = 0; p.top_p = 1.0f; p.min_p = 0.0f; p.temperature = temp; p.gumbel = gum; p.seed = 777;
+                std::vector<long long> cnt(7, 0);
+                long long banned = 0, n = 0, redrawn = 0;
+                for (int c = 0; c < calls; ++c) {
+                    const uint64_t base = (uint64_t) c * T;
+                    p.token_mask = nullptr;
+                    p.counter = base;
+                    auto first = rows.sample(p, nullptr);
+                    p.token_mask = dm;
+                    p.counter = reuse ? base : strata::kernels::grammar_resample_counter((int64_t) base);   // row t: base + t (| bit 60)
+                    const auto second = rows.sample(p, nullptr);
+                    for (int t = 0; t < T; ++t) {
+                        int v = first[(size_t) t];
+                        if (!strata::kernels::token_mask_allows(words.data(), (int) words.size(), v)) { v = second[(size_t) t]; ++redrawn; }
+                        ++n;
+                        const int* hit = std::find(ids, ids + 7, v);
+                        if (hit == ids + 7 || !allow[(size_t) v]) ++banned; else ++cnt[(size_t) (hit - ids)];
+                    }
+                }
+                double sum = 0.0;
+                for (int i = 0; i < 7; ++i) if (ok_id[i]) sum += std::exp((double) lg[i] / temp);
+                double worst = 0.0;
+                for (int i = 0; i < 7; ++i) {
+                    if (!ok_id[i]) continue;
+                    const double pi = std::exp((double) lg[i] / temp) / sum, f = (double) cnt[(size_t) i] / (double) n;
+                    worst = std::max(worst, std::fabs(f - pi) / std::sqrt(pi * (1.0 - pi) / (double) n));
+                }
+                const bool ok = banned == 0 && worst <= 5.0 && redrawn > n / 4;
+                std::printf("  check-then-redraw temp %.1f %-6s %-14s %s (%lld draws, %lld redrawn, %lld banned, worst %.2f sigma)\n",
+                            temp, gum ? "gumbel" : "philox", reuse ? "same counter" : "resample ctr",
+                            reuse ? (ok ? "exact here (info)" : "biased (info, not judged)") : ok ? "matches" : "*** WRONG ***",
+                            n, redrawn, banned, worst);
+                if (!reuse) mbad += !ok;
+            }
+            strata::kernels::SamplerParams p;
+            p.greedy = true; p.temperature = 0.0f;
+            const auto plain = rows.sample(p, nullptr);
+            p.token_mask = dm;
+            const auto masked = rows.sample(p, nullptr);
+            bool gok = true;
+            for (int t = 0; t < T; ++t) {
+                const int v = strata::kernels::token_mask_allows(words.data(), (int) words.size(), plain[(size_t) t]) ? plain[(size_t) t]
+                                                                                                                    : masked[(size_t) t];
+                gok = gok && v == 248319 && plain[(size_t) t] == 150001;
+            }
+            std::printf("  %-34s %s\n", "check-then-redraw greedy", gok ? "matches" : "*** WRONG ***");
+            mbad += !gok;
+            cudaFree(dm);
+        }
         std::printf("  token mask: %lld chains, %d failures\n", mchecks, mbad);
         bad += mbad;
     }
