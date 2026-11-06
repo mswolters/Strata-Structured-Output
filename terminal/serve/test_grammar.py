@@ -503,5 +503,19 @@ class GrammarSessionUnit(unittest.TestCase):
         self.assertEqual(out.stdout.strip().splitlines()[-1], "False", out.stderr)
 
 
+class GrammarVocabSize(unittest.TestCase):
+    """The mask is ceil(n_vocab / 32) words of the ENGINE's vocabulary: INFO n_vocab= (engine 0.1.57+) wins over the
+    tokenizer's length, which can differ (a pack's vocab.json without or with padding rows)."""
+
+    def test_info_n_vocab_wins(self):
+        tok = SimpleNamespace(tokens=["x"] * 100)
+        self.assertEqual(grammar.vocab_size(tok, SimpleNamespace(info={"n_vocab": 248320, "token_mask": 1})), 248320)
+
+    def test_tokenizer_length_without_info(self):
+        tok = SimpleNamespace(tokens=["x"] * 100)
+        self.assertEqual(grammar.vocab_size(tok, SimpleNamespace(info={"token_mask": 1})), 100)
+        self.assertEqual(grammar.vocab_size(tok, None), 100)
+
+
 if __name__ == "__main__":
     unittest.main()
