@@ -242,6 +242,67 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // THE GRAMMAR MASK (SamplerParams::token_mask, #3758) through the rejection verifier: one mask for every row (the
+    // only form the field has), drafts inside and outside it.  Every out[t] must be the unmasked verifier's over logits
+    // with -inf at the masked tokens, and no row may return a masked token (a masked draft has p(d) = 0: rejected, and
+    // the residual is over p's support).  Not a claim that one mask is right for draft rows: see sampler.hpp.
+    long long mrows = 0, mbad = 0;
+    for (int nv : {1000, 248320}) {
+        for (int T : {2, 5, 8}) {
+            for (int rep = 0; rep < 12; ++rep) {
+                SamplerParams p;
+                const int tk[] = {1, 5, 20, 64, 0};
+                p.top_k = tk[g() % 5];
+                p.top_p = rep % 2 ? 0.9f : 1.0f;
+                p.min_p = rep % 3 == 1 ? 0.05f : 0.0f;
+                p.temperature = rep % 4 == 0 ? 0.6f : 1.0f;
+                p.seed = g();
+                p.counter = g() % 100000;
+                std::normal_distribution<float> nd(0.0f, 2.5f);
+                std::vector<float> flat((size_t) T * nv), masked;
+                for (auto& x : flat) x = nd(g);
+                const int n_allowed = rep % 3 == 0 ? 1 : rep % 3 == 1 ? 5 : nv / 2;
+                std::vector<char> allow((size_t) nv, 0);
+                for (int i = 0; i < n_allowed; ++i) allow[(size_t) (g() % nv)] = 1;
+                std::vector<uint32_t> bits((size_t) strata::kernels::token_mask_words(nv), 0u);
+                for (int v = 0; v < nv; ++v) if (allow[(size_t) v]) bits[(size_t) v >> 5] |= 1u << (v & 31);
+                masked = flat;
+                for (int t = 0; t < T; ++t)
+                    for (int v = 0; v < nv; ++v) if (!allow[(size_t) v]) masked[(size_t) t * nv + v] = -INFINITY;
+                // drafts: half allowed, half anything (mostly masked when the mask is sparse); no q lists (point masses)
+                std::vector<int32_t> dtok((size_t) (T - 1));
+                for (auto& d : dtok) {
+                    d = (int32_t) (g() % nv);
+                    if (g() & 1u) for (int v = 0; v < nv; ++v) if (allow[(size_t) ((d + v) % nv)]) { d = (d + v) % nv; break; }
+                }
+                uint32_t* d_mask = nullptr;
+                check(cudaMalloc((void**) &d_mask, bits.size() * sizeof(uint32_t)), "malloc mask");
+                check(cudaMemcpy(d_mask, bits.data(), bits.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "up mask");
+                check(cudaMemcpy(d_dtok, dtok.data(), dtok.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up dtok");
+                int want[kMaxT], got[kMaxT];
+                check(cudaMemcpy(d_logits, masked.data(), masked.size() * sizeof(float), cudaMemcpyHostToDevice), "up masked");
+                if (!strata::kernels::sample_tokens_spec(d_logits, T, nv, nullptr, 0, p, d_dtok, d_q, 0, d_out, nullptr)) return 1;
+                check(cudaDeviceSynchronize(), "sync");
+                check(cudaMemcpy(want, d_out, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "down");
+                check(cudaMemcpy(d_logits, flat.data(), flat.size() * sizeof(float), cudaMemcpyHostToDevice), "up logits");
+                p.token_mask = d_mask;
+                if (!strata::kernels::sample_tokens_spec(d_logits, T, nv, nullptr, 0, p, d_dtok, d_q, 0, d_out, nullptr)) return 1;
+                check(cudaDeviceSynchronize(), "sync");
+                check(cudaMemcpy(got, d_out, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "down");
+                cudaFree(d_mask);
+                for (int t = 0; t < T; ++t) {
+                    ++mrows;
+                    if (got[t] != want[t] || got[t] < 0 || got[t] >= nv || !allow[(size_t) got[t]]) {
+                        if (++mbad <= 10)
+                            std::printf("MASK MISMATCH nv %d T %d row %d: masked %d, pre-masked %d (allowed %d)\n", nv, T, t,
+                                        got[t], want[t], n_allowed);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("spec_verify_parity: token mask: %lld rows: %lld mismatches\n", mrows, mbad);
+    bad += mbad;
     std::printf("spec_verify_parity: %lld rows (%lld drafts kept, %lld rejected, %lld plain last rows, %lld with a q list): %lld mismatches\n",
                 rows, accepted, rejected, plain, qrows_total, bad);
     cudaFree(d_logits); cudaFree(d_out); cudaFree(d_hist); cudaFree(d_dtok); cudaFree(d_q);

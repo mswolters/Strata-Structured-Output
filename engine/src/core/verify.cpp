@@ -952,6 +952,11 @@ Verifier::~Verifier() {
     if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
+    if (mask_ev_) { cudaEventSynchronize(mask_ev_); cudaEventDestroy(mask_ev_); }   // no copy may still read the staging
+    if (token_mask_dev_) cudaFree(token_mask_dev_);
+    if (token_mask_pin_) cudaFreeHost(token_mask_pin_);
+    if (slot_mask_dev_) cudaFree(slot_mask_dev_);
+    if (slot_mask_pin_) cudaFreeHost(slot_mask_pin_);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -1206,6 +1211,71 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
+}
+
+// One mask (`words` uint32) into `dev` through the pinned `pin`, on cs_: the window's sampling, queued on cs_ after it,
+// reads the new mask.  The staging is rewritten only once the previous copy out of it is done (mask_ev_: every mask
+// copy is on cs_, so the last one done means all are).
+bool Verifier::upload_mask(uint32_t* dev, uint32_t* pin, const uint32_t* mask, int words, std::string& err) {
+    if (mask_ev_ == nullptr && cudaEventCreateWithFlags(&mask_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        mask_ev_ = nullptr;
+        err = "cannot create the token mask event"; return false;
+    }
+    if (mask_ev_live_ && cudaEventSynchronize(mask_ev_) != cudaSuccess) { err = "the previous token mask copy failed"; return false; }
+    mask_ev_live_ = false;
+    std::memcpy(pin, mask, (size_t) words * sizeof(uint32_t));
+    if (cudaMemcpyAsync(dev, pin, (size_t) words * sizeof(uint32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaEventRecord(mask_ev_, cs_) != cudaSuccess) {
+        err = "cannot upload the token mask"; return false;
+    }
+    mask_ev_live_ = true;
+    return true;
+}
+
+namespace {
+// A mask must have the vocabulary's word count and allow at least one token below n_vocab (bits past it are ignored).
+bool check_token_mask(const uint32_t* mask, int words, int64_t n_vocab, std::string& err) {
+    if (words != strata::kernels::token_mask_words((int) n_vocab)) { err = "token_mask vocabulary size mismatch"; return false; }
+    const int full = (int) (n_vocab / 32), rest = (int) (n_vocab % 32);
+    bool any = false;
+    for (int w = 0; w < full && !any; ++w) any = mask[w] != 0u;
+    if (!any && rest > 0) any = (mask[full] & ((1u << rest) - 1u)) != 0u;
+    if (!any) { err = "token_mask allows no token"; return false; }
+    return true;
+}
+}  // namespace
+
+bool Verifier::set_token_mask(const uint32_t* mask, int words, std::string& err) {
+    if (next_ && !next_->set_token_mask(mask, words, err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;   // an earlier stage of a layer split: the last one samples
+    if (mask == nullptr || words == 0) {
+        token_mask_on_ = false;
+        sampling_.token_mask = nullptr;
+        return true;
+    }
+#if defined(STRATA_GPU_METAL)
+    err = "token_mask is not supported on Metal"; return false;
+#else
+    if (!check_token_mask(mask, words, n_vocab_, err)) return false;
+    const OnDevice on_device(device_);
+    const size_t bytes = (size_t) words * sizeof(uint32_t);
+    if (token_mask_dev_ == nullptr) {
+        if (cudaMalloc((void**) &token_mask_dev_, bytes) != cudaSuccess) {
+            token_mask_dev_ = nullptr;
+            err = "cannot allocate the token mask"; return false;
+        }
+        if (cudaHostAlloc((void**) &token_mask_pin_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            token_mask_pin_ = nullptr;
+            cudaFree(token_mask_dev_);
+            token_mask_dev_ = nullptr;
+            err = "cannot allocate the token mask staging"; return false;
+        }
+    }
+    if (!upload_mask(token_mask_dev_, token_mask_pin_, mask, words, err)) return false;
+    token_mask_on_ = true;
+    sampling_.token_mask = token_mask_dev_;
+    return true;
+#endif
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -6157,7 +6227,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    // A grammar mask (set_token_mask) samples the head here too, greedy included: the graph's recorded argmax ignores
+    // it.  The one mask applies to every row; rows after a draft would need their own (not supported: no drafts).
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
+                          sampling_.token_mask != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
@@ -8106,6 +8179,50 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     return true;
 }
 
+bool Verifier::set_slot_token_mask(int slot, const uint32_t* mask, int words, std::string& err) {
+    if (next_ && !next_->set_slot_token_mask(slot, mask, words, err)) return false;
+    if (le_ >= 0 && le_ < g_->n_layers) return true;
+    if (slot < 0 || slot >= (int) slot_sp_.size()) return true;
+    if (slot_mask_on_.size() < slot_sp_.size()) slot_mask_on_.resize(slot_sp_.size(), 0);
+    if (mask == nullptr || words == 0) {
+        slot_mask_on_[(size_t) slot] = 0;
+        slot_sp_[(size_t) slot].token_mask = nullptr;
+        return true;
+    }
+#if defined(STRATA_GPU_METAL)
+    err = "token_mask is not supported on Metal"; return false;
+#else
+    if (!check_token_mask(mask, words, n_vocab_, err)) return false;
+    const OnDevice on_device(device_);
+    const size_t per = (size_t) words;
+    if (slot_mask_dev_ == nullptr || slot_mask_cap_ < (int) slot_sp_.size()) {
+        // (once, after init_slots: a slot count that grew would move masks a pending copy still writes - wait for it)
+        if (mask_ev_live_) { (void) cudaEventSynchronize(mask_ev_); mask_ev_live_ = false; }
+        if (slot_mask_dev_ != nullptr) { cudaFree(slot_mask_dev_); slot_mask_dev_ = nullptr; }
+        if (slot_mask_pin_ != nullptr) { cudaFreeHost(slot_mask_pin_); slot_mask_pin_ = nullptr; }
+        slot_mask_cap_ = 0;
+        std::fill(slot_mask_on_.begin(), slot_mask_on_.end(), 0);
+        for (auto& s : slot_sp_) s.token_mask = nullptr;
+        const size_t bytes = per * slot_sp_.size() * sizeof(uint32_t);
+        if (cudaMalloc((void**) &slot_mask_dev_, bytes) != cudaSuccess) {
+            slot_mask_dev_ = nullptr;
+            err = "cannot allocate the slots' token masks"; return false;
+        }
+        if (cudaHostAlloc((void**) &slot_mask_pin_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            slot_mask_pin_ = nullptr;
+            cudaFree(slot_mask_dev_);
+            slot_mask_dev_ = nullptr;
+            err = "cannot allocate the slots' token mask staging"; return false;
+        }
+        slot_mask_cap_ = (int) slot_sp_.size();
+    }
+    if (!upload_mask(slot_mask_dev_ + (size_t) slot * per, slot_mask_pin_ + (size_t) slot * per, mask, words, err)) return false;
+    slot_mask_on_[(size_t) slot] = 1;
+    slot_sp_[(size_t) slot].token_mask = slot_mask_ptr(slot);
+    return true;
+#endif
+}
+
 // One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
 // Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
 // (slot_penalty_rows), staged on the device like a solo window's.
@@ -8114,7 +8231,7 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
     const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-    const bool bias = sp.logit_bias != nullptr;
+    const bool bias = sp.logit_bias != nullptr || sp.token_mask != nullptr;   // a grammar mask is drawn again as a bias is
     hist = nullptr;
     hlen = 0;
     if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
@@ -8845,7 +8962,8 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
+                          sampling_.token_mask != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;

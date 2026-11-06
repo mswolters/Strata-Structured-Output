@@ -532,6 +532,168 @@ int main(int argc, char** argv) {
         cudaFree(db);
     }
 
+    // ---- THE GRAMMAR MASK (SamplerParams::token_mask, #3758).  For every mask and chain: (a) no masked token is ever
+    // returned; (b) the masked call is token for token the unmasked call over logits with -inf at the masked tokens
+    // (the logit_bias ban the parity above pins), and the host mirror over those logits; (c) a mask that allows
+    // everything is the unmasked call; (d) the sampled frequencies over a 5-token mask are the softmax over those 5.
+    // The padding bits past n_vocab are set, so a kernel that read them would be seen.
+    {
+        int mbad = 0;
+        long long mchecks = 0;
+        const float ninf = -std::numeric_limits<float>::infinity();
+        auto bits_of = [](const std::vector<char>& allow) {
+            std::vector<uint32_t> w(((size_t) allow.size() + 31) / 32, 0u);
+            for (size_t v = 0; v < allow.size(); ++v) if (allow[v]) w[v >> 5] |= 1u << (v & 31);
+            const size_t rest = allow.size() % 32;
+            if (rest != 0) w.back() |= ~((1u << rest) - 1u);   // padding: must be ignored
+            return w;
+        };
+        auto upload = [](const std::vector<uint32_t>& w) {
+            uint32_t* d = nullptr;
+            check(cudaMalloc(&d, w.size() * sizeof(uint32_t)), "mask malloc");
+            check(cudaMemcpy(d, w.data(), w.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "mask upload");
+            return d;
+        };
+        for (int nv : {512, 5000, 248320}) {
+            const int T = 4, H = 8;
+            std::mt19937 rng((unsigned) nv);
+            std::normal_distribution<float> g(0.0f, 2.5f);
+            std::vector<float> l((size_t) nv * T);
+            for (auto& x : l) x = g(rng);
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < 6; ++j) l[(size_t) t * nv + rng() % nv] += 5.0f + (float) (rng() % 100) / 20.0f;
+            std::vector<int> hist((size_t) T * H);
+            for (auto& h : hist) h = (int) (rng() % (unsigned) std::min(nv, 64));
+            // the masks: everything, 1 / 2 / 3 / 5 allowed (a few in the history, so the penalties meet them), every
+            // row's argmax banned, a random half
+            struct Mask { const char* name; std::vector<char> allow; };
+            std::vector<Mask> masks;
+            masks.push_back({"all allowed", std::vector<char>((size_t) nv, 1)});
+            for (int n : {1, 2, 3, 5}) {
+                std::vector<char> a((size_t) nv, 0);
+                for (int i = 0; i < n; ++i) a[(size_t) (i == 1 ? hist[0] : (int) (rng() % (unsigned) nv))] = 1;
+                masks.push_back({n == 1 ? "1 allowed" : n == 2 ? "2 allowed" : n == 3 ? "3 allowed" : "5 allowed", a});
+            }
+            {
+                std::vector<char> a((size_t) nv, 1);
+                for (int t = 0; t < T; ++t)
+                    a[(size_t) (std::max_element(l.begin() + (size_t) t * nv, l.begin() + (size_t) (t + 1) * nv) -
+                                (l.begin() + (size_t) t * nv))] = 0;
+                masks.push_back({"argmax banned", a});
+            }
+            {
+                std::vector<char> a((size_t) nv, 0);
+                for (auto& x : a) x = (char) (rng() & 1u);
+                a[0] = 1;
+                masks.push_back({"random half", a});
+            }
+            DeviceRows raw(l, T, hist, H);
+            for (const Mask& m : masks) {
+                std::vector<float> lm = l;
+                for (int t = 0; t < T; ++t)
+                    for (int v = 0; v < nv; ++v) if (!m.allow[(size_t) v]) lm[(size_t) t * nv + v] = ninf;
+                DeviceRows pre(lm, T, hist, H);
+                uint32_t* dm = upload(bits_of(m.allow));
+                const bool everything = std::all_of(m.allow.begin(), m.allow.end(), [](char c) { return c != 0; });
+                int case_bad = 0, cases = 0;
+                auto one = [&](strata::kernels::SamplerParams p) {
+                    ++cases;
+                    p.token_mask = nullptr;
+                    const auto want = pre.sample(p, nullptr);
+                    const auto plain = everything ? raw.sample(p, nullptr) : want;
+                    p.token_mask = dm;
+                    const auto got = raw.sample(p, nullptr);
+                    bool ok = got == want && got == plain;
+                    for (int t = 0; t < T; ++t) {
+                        const int v = got[(size_t) t];
+                        if (v < 0 || v >= nv || !m.allow[(size_t) v]) { ok = false; continue; }
+                        if (nv > 5000) continue;   // the host mirror over the masked logits (O(k x nv): small vocabularies)
+                        const auto win = window_of(hist, H, t, p.penalty_last_n);
+                        const bool greedy = p.greedy || p.temperature <= 0.0f;
+                        const int k = greedy ? 1 : sampled_k(p.top_k, nv);
+                        const SelList sel = mirror_select(lm.data() + (size_t) t * nv, nv, win, p, k);
+                        if (v != (greedy ? sel.ids[0] : mirror_pick(sel, k, p, t))) ok = false;
+                    }
+                    ++mchecks;
+                    if (!ok) {
+                        if (++case_bad <= 2)
+                            std::printf("    MASK MISMATCH nv %d %s: greedy %d top_k %d top_p %.2f min_p %.2f temp %.2f gumbel %d pen %d: got %d want %d\n",
+                                        nv, m.name, (int) p.greedy, p.top_k, p.top_p, p.min_p, p.temperature, (int) p.gumbel,
+                                        p.penalty_last_n, got[0], want[0]);
+                    }
+                };
+                for (bool pen : {false, true}) {
+                    strata::kernels::SamplerParams p;
+                    p.greedy = true; p.temperature = 0.0f;
+                    if (pen) { p.penalty_last_n = H; p.penalty_repeat = 1.3f; p.penalty_freq = 0.5f; p.penalty_present = 0.4f; }
+                    one(p);
+                    for (int tk : {1, 5, 20, 64, 0}) for (float tp : {1.0f, 0.9f}) for (float mp : {0.0f, 0.05f})
+                        for (float temp : {0.7f, 1.3f}) for (bool gum : {false, true}) {
+                            p.greedy = false; p.temperature = temp; p.top_k = tk; p.top_p = tp; p.min_p = mp; p.gumbel = gum;
+                            p.seed = 1000u + (uint64_t) tk; p.counter = (uint64_t) (cases * 7);
+                            one(p);
+                        }
+                }
+                std::printf("  %-34s %s (%d of %d chains differ)\n",
+                            (std::string("mask nv ") + std::to_string(nv) + ", " + m.name).c_str(),
+                            case_bad ? "*** WRONG ***" : "matches", case_bad, cases);
+                mbad += case_bad;
+                cudaFree(dm);
+            }
+        }
+        // (d) the frequencies: 64 equal rows at the engine's vocabulary, 5 allowed tokens and a banned leader (logit
+        // 30), top_k / top_p / min_p off; 300 calls of 64 draws.  Each frequency within 5 sigma of the restricted
+        // softmax; greedy takes the best allowed token.
+        {
+            const int nv = 248320, T = 64, calls = 300;
+            const int ids[5] = {7, 4100, 77777, 150001, 248319};
+            const float lg[5] = {1.0f, 0.5f, 0.0f, -0.5f, 2.0f};
+            std::vector<float> row((size_t) nv, -1.0f), l;
+            std::vector<char> allow((size_t) nv, 0);
+            for (int i = 0; i < 5; ++i) { row[(size_t) ids[i]] = lg[i]; allow[(size_t) ids[i]] = 1; }
+            row[12345] = 30.0f;   // the argmax, banned
+            l.reserve((size_t) nv * T);
+            for (int t = 0; t < T; ++t) l.insert(l.end(), row.begin(), row.end());
+            DeviceRows rows(l, T, {}, 0);
+            uint32_t* dm = upload(bits_of(allow));
+            for (float temp : {1.0f, 0.6f}) for (bool gum : {false, true}) {
+                strata::kernels::SamplerParams p;
+                p.top_k = 0; p.top_p = 1.0f; p.min_p = 0.0f; p.temperature = temp; p.gumbel = gum; p.seed = 4242;
+                p.token_mask = dm;
+                std::vector<long long> cnt(5, 0);
+                long long banned = 0, n = 0;
+                for (int c = 0; c < calls; ++c) {
+                    p.counter = (uint64_t) c * T;
+                    for (int v : rows.sample(p, nullptr)) {
+                        ++n;
+                        const int* hit = std::find(ids, ids + 5, v);
+                        if (hit == ids + 5) ++banned; else ++cnt[(size_t) (hit - ids)];
+                    }
+                }
+                double sum = 0.0;
+                for (int i = 0; i < 5; ++i) sum += std::exp((double) lg[i] / temp);
+                double worst = 0.0;
+                for (int i = 0; i < 5; ++i) {
+                    const double pi = std::exp((double) lg[i] / temp) / sum, f = (double) cnt[(size_t) i] / (double) n;
+                    worst = std::max(worst, std::fabs(f - pi) / std::sqrt(pi * (1.0 - pi) / (double) n));
+                }
+                const bool ok = banned == 0 && worst <= 5.0;
+                std::printf("  mask frequencies temp %.1f %-8s %s (%lld draws, %lld banned, worst %.2f sigma)\n", temp,
+                            gum ? "gumbel" : "philox", ok ? "matches" : "*** WRONG ***", n, banned, worst);
+                mbad += !ok;
+            }
+            strata::kernels::SamplerParams p;
+            p.greedy = true; p.temperature = 0.0f; p.token_mask = dm;
+            const auto gg = rows.sample(p, nullptr);
+            const bool gok = std::all_of(gg.begin(), gg.end(), [](int v) { return v == 248319; });
+            std::printf("  %-34s %s\n", "mask greedy, argmax banned", gok ? "matches" : "*** WRONG ***");
+            mbad += !gok;
+            cudaFree(dm);
+        }
+        std::printf("  token mask: %lld chains, %d failures\n", mchecks, mbad);
+        bad += mbad;
+    }
+
     // ---- fixture 1: plain greedy.  top_k = 0 (disabled), top_p = 1 (disabled), T = 1 -> argmax.
     {
         strata::kernels::SamplerParams p; p.top_k = 0; p.top_p = 1.0f; p.temperature = 1.0f; p.greedy = true;
