@@ -7,6 +7,7 @@ one (its length, the padding bits, at least one token allowed) and that its own 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -206,7 +207,8 @@ while True:
     grammar = 'grammar=1' in fields
     plan = cfg['plans'][min(req, len(cfg['plans']) - 1)]
     req += 1
-    note(kind='gen', grammar=grammar or 'grammar=2' in fields, drafts='grammar=2' in fields, req=req)
+    note(kind='gen', grammar=grammar or 'grammar=2' in fields, drafts='grammar=2' in fields, req=req,
+         prompt=fields[-1])
     max_new, wish, n = int(fields[1]), list(plan['wish']), 0
     rng = random.Random(plan.get('seed', 0))
     if 'grammar=2' in fields:
@@ -436,6 +438,71 @@ class GrammarProtocol(unittest.TestCase):
         self.assertFalse(grammar.engine_can_mask(self.engine))
         self.engine.multi = 0
         self.assertIsNotNone(grammar.session_for(self.svc, FORMAT, False))
+
+    # ---- schema_in_prompt: nothing in the system prompt changes while the grammar masks the answer
+    DIRECTIVE = "OUTPUT FORMAT REQUIREMENT"
+
+    def gens(self):
+        return [e for e in self.events() if e["kind"] == "gen"]
+
+    def prompt_of(self, gen):
+        return self.tok.decode([int(x) for x in gen["prompt"].split(",")])
+
+    def chat_prompt(self, fmt):
+        """Send a chat request; the text of the prompt the engine got, and the reply."""
+        code, reply = self.chat(fmt)
+        self.assertEqual(code, 200, reply)
+        return self.prompt_of(self.gens()[-1]), reply
+
+    def test_schema_in_prompt_off_leaves_the_prompt_alone_under_a_grammar(self):
+        self.start([self.plan(RIGHT + "<|im_end|>"), self.plan(RIGHT + "<|im_end|>")])
+        prompt_on, _ = self.chat_prompt(FORMAT)
+        self.assertIn(self.DIRECTIVE, prompt_on)
+        prompt_off, reply = self.chat_prompt({**FORMAT, "schema_in_prompt": False})
+        self.assertNotIn(self.DIRECTIVE, prompt_off)
+        self.assertNotIn("JSON Schema", prompt_off)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+        self.assertTrue(self.gens()[-1]["grammar"])                      # and the answer was still masked
+
+    def test_schema_in_prompt_off_gives_the_same_prompt_as_a_plain_request(self):
+        self.start([self.plan(RIGHT + "<|im_end|>"), self.plan("hello<|im_end|>")])
+        self.chat_prompt({**FORMAT, "schema_in_prompt": False})
+        body = {"messages": [{"role": "user", "content": "A person, please."}], "reasoning_effort": "none",
+                "max_tokens": 200}
+        code, _ = self.post("/v1/chat/completions", body)
+        self.assertEqual(code, 200)
+        first, second = self.gens()[:2]
+        self.assertEqual(first["prompt"], second["prompt"])               # byte for byte the same prompt
+
+    def test_schema_in_prompt_off_puts_the_schema_back_when_nothing_masks_the_answer(self):
+        self.start([self.plan(RIGHT + "<|im_end|>")], mask=False)
+        prompt, reply = self.chat_prompt({**FORMAT, "schema_in_prompt": False})
+        self.assertIn(self.DIRECTIVE, prompt)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+
+    def test_the_environment_turns_it_off_and_the_request_wins(self):
+        self.start([self.plan(RIGHT + "<|im_end|>"), self.plan(RIGHT + "<|im_end|>")])
+        with mock.patch.dict(os.environ, {"STRATA_SCHEMA_IN_PROMPT": "0"}):
+            prompt, _ = self.chat_prompt(FORMAT)
+            self.assertNotIn(self.DIRECTIVE, prompt)
+            prompt, _ = self.chat_prompt({**FORMAT, "schema_in_prompt": True})
+            self.assertIn(self.DIRECTIVE, prompt)
+
+    def test_schema_in_prompt_must_be_boolean(self):
+        self.start([self.plan(RIGHT + "<|im_end|>")])
+        code, reply = self.chat({**FORMAT, "schema_in_prompt": "no"})
+        self.assertEqual(code, 400, reply)
+        self.assertIn("schema_in_prompt must be boolean", json.dumps(reply))
+
+    def test_responses_route_schema_in_prompt_off(self):
+        self.start([self.plan(RIGHT + "<|im_end|>"), self.plan(RIGHT + "<|im_end|>")])
+        fmt = {"type": "json_schema", "name": "person", "schema": PERSON, "strict": True}
+        for flag, wanted in ((None, True), (False, False)):
+            body = {"input": "A person, please.", "reasoning": {"effort": "none"}, "max_output_tokens": 200,
+                    "text": {"format": {**fmt, **({} if flag is None else {"schema_in_prompt": flag})}}}
+            code, reply = self.post("/v1/responses", body)
+            self.assertEqual(code, 200, reply)
+            self.assertEqual(self.DIRECTIVE in self.prompt_of(self.gens()[-1]), wanted)
 
     def test_a_dead_end_ends_the_reply_cleanly(self):
         # the engine ignores the mask once (writes "x" where only a key can follow): the matcher refuses it, the

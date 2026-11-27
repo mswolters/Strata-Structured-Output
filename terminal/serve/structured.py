@@ -8,6 +8,7 @@ silently retried or returned as successful structured output.
 and json_schema is then checked only to be one JSON object, and the server says so once.
 """
 import json
+import os
 import threading
 
 
@@ -120,7 +121,20 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
+SCHEMA_ENV = "STRATA_SCHEMA_IN_PROMPT"
+
+
+def schema_in_prompt(response_format) -> bool:
+    """Whether the schema directive goes into the system prompt.  The request's `schema_in_prompt` (a boolean in
+    response_format) wins; otherwise STRATA_SCHEMA_IN_PROMPT=0 turns it off for every request.  Off only holds while
+    the grammar masks the answer: the server puts the directive back when a request cannot be masked."""
+    if isinstance(response_format, dict) and "schema_in_prompt" in response_format:
+        return response_format["schema_in_prompt"] is not False
+    return os.environ.get(SCHEMA_ENV, "1").strip() != "0"
+
+
+def prepare_format(response_format, messages, with_tools=False, inject=None):
+    """`inject` None: as schema_in_prompt() says.  False: the messages come back as they were, with no directive."""
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -128,6 +142,8 @@ def prepare_format(response_format, messages, with_tools=False):
     kind = response_format.get("type")
     if kind == "text":
         return messages, None
+    if "schema_in_prompt" in response_format and not isinstance(response_format["schema_in_prompt"], bool):
+        raise ValueError("response_format.schema_in_prompt must be boolean")
     if kind == "json_object":
         schema = {"type": "object"}
         modules = None                 # the standard library is enough for "one JSON object"
@@ -182,6 +198,10 @@ def prepare_format(response_format, messages, with_tools=False):
                       "what you write once you are done with the tools.")
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
+    if inject is None:
+        inject = schema_in_prompt(response_format)
+    if not inject:
+        return messages, validator
     messages = [dict(message) for message in messages]
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""

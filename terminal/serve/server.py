@@ -394,7 +394,7 @@ from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import grammar as grammar_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import StructuredOutputError, prepare_format, schema_in_prompt, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -8998,6 +8998,7 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+            plain_messages = messages                 # (for the fallback below: schema_in_prompt off needs the grammar)
             messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
@@ -9043,14 +9044,24 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            max_new_asked = max_new
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+            gram = None
             if validator is not None and not tools and not use_mcp:
                 # #3758: an engine that masks its sampler is held to the schema token by token (serve/grammar.py);
                 # the answer is still validated below.  Otherwise (or a schema llguidance cannot compile): as before.
                 gram = grammar_api.session_for(svc, req.get("response_format"), thinking)
                 if gram is not None:
                     req = {**req, grammar_api.SAMPLING_KEY: gram}
+            if validator is not None and gram is None and not schema_in_prompt(req.get("response_format")):
+                # schema_in_prompt is off but nothing masks this answer: the model must be told the schema after all
+                print("[strata] response_format: schema_in_prompt is off, but this request is not grammar-constrained; "
+                      "the schema goes into the system prompt", flush=True)
+                messages, _ = prepare_format(req.get("response_format"), plain_messages, with_tools=bool(tools),
+                                             inject=True)
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new_asked, force=force, req=req,
+                                                     cancel=cancel)
+            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
@@ -9268,6 +9279,7 @@ def make_handler(svc: Service):
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
+            plain_messages = messages                        # (for the fallback below: schema_in_prompt off needs the grammar)
             try:
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
             except ValueError as e:
@@ -9299,21 +9311,34 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
-            try:
+            def read_prompt(msgs, shown):
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
-                except ValueError:
-                    if shown is tools:
-                        raise
-                    shown = tools                            # too long with the kept tools: the request as sent
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
-            except ResponsesError:
-                raise
-            except ValueError as e:                          # too long for the context, an image without vision
-                raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
-                    from None
+                    try:
+                        return svc.prepare(msgs, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                           req=req, cancel=cancel), shown
+                    except ValueError:
+                        if shown is tools:
+                            raise
+                        shown = tools                        # too long with the kept tools: the request as sent
+                        return svc.prepare(msgs, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                           req=req, cancel=cancel), shown
+                except ResponsesError:
+                    raise
+                except ValueError as e:                      # too long for the context, an image without vision
+                    raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                        from None
+            (ids, thinking, max_new), shown = read_prompt(messages, shown)
+            gram = None
+            if validator is not None and not tools:          # #3758: as on the chat path (serve/grammar.py)
+                gram = grammar_api.session_for(svc, responses_api.text_format(req), thinking)
+                if gram is not None:
+                    req = {**req, grammar_api.SAMPLING_KEY: gram}
+            if validator is not None and gram is None and not schema_in_prompt(responses_api.text_format(req)):
+                print("[strata] text.format: schema_in_prompt is off, but this request is not grammar-constrained; "
+                      "the schema goes into the system prompt", flush=True)
+                messages, _ = prepare_format(responses_api.text_format(req), plain_messages, with_tools=bool(tools),
+                                             inject=True)
+                (ids, thinking, max_new), shown = read_prompt(messages, shown)
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
@@ -9328,10 +9353,6 @@ def make_handler(svc: Service):
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
-            if validator is not None and not tools:          # #3758: as on the chat path (serve/grammar.py)
-                gram = grammar_api.session_for(svc, responses_api.text_format(req), thinking)
-                if gram is not None:
-                    req = {**req, grammar_api.SAMPLING_KEY: gram}
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 

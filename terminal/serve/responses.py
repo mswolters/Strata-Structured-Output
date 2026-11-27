@@ -610,6 +610,8 @@ def text_format(req: dict):
     if kind in (None, "text"):
         return None
     extra = {"repair_latex_escapes": True} if fmt.get("repair_latex_escapes") is True else {}   # #2893, opt-in
+    if "schema_in_prompt" in fmt:                      # kept as sent: structured.prepare_format refuses a non-boolean
+        extra["schema_in_prompt"] = fmt["schema_in_prompt"]
     if kind == "json_object":
         return {"type": "json_object", **extra}
     if kind == "json_schema":
