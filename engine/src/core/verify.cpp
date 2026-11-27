@@ -6268,9 +6268,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     // A grammar mask (set_token_mask) samples the head here too, greedy included: the graph's recorded argmax ignores
-    // it.  The one mask applies to every row; rows after a draft would need their own (not supported: no drafts).
+    // it.  grammar=1: ONE mask for every row of the window (it runs without drafts).  grammar=2 (head_forced_, and no
+    // mask on the window): every row is drawn unmasked here, and the engine draws a refused one again (resample_row).
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
-                          sampling_.token_mask != nullptr || head_forced_)) {   // (head_forced_: grammar=2, unmasked rows)
+                          sampling_.token_mask != nullptr || head_forced_)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
