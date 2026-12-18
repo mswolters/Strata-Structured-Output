@@ -41,7 +41,7 @@ Grammar drafts (`grammar=2`, when INFO also says `token_mask_drafts=1`; STRATA_G
   distribution exactly when the filters keep every valid token with mass (temperature alone), else close to it.
 
 Thinking is not constrained: while the model thinks every token is allowed, and the grammar starts after the token
-that ends the thinking (`</think>`, one token).  A thinking model whose tokenizer has no single `</think>` token is
+that ends the thinking (`</think>`, one token; `[/THINK]` for NemoChonk).  A thinking model whose tokenizer has no single `</think>` token is
 left on prompt-and-validate.
 """
 from __future__ import annotations
@@ -433,10 +433,10 @@ def _clip(mask: bytes, n_vocab: int) -> bytes:
     return bytes(out)
 
 
-def think_end_id(tok):
-    """`</think>` as one token, or None."""
+def think_end_id(tok, text: str = "</think>"):
+    """`</think>` (or the family's own end of thinking: `[/THINK]` for NemoChonk) as one token, or None."""
     try:
-        ids = tok.encode("</think>", parse_special=True)
+        ids = tok.encode(text, parse_special=True)
     except Exception:  # noqa: BLE001 - a tokenizer without it
         return None
     return int(ids[0]) if len(ids) == 1 else None
@@ -458,7 +458,7 @@ def session_for(svc, response_format, thinking: bool):
     tok, engine = svc.tok, svc.engine
     gate = None
     if thinking:
-        gate = think_end_id(tok)
+        gate = think_end_id(tok, svc.think_end if getattr(svc, "nemochonk", False) else "</think>")
         if gate is None:
             _say_once("no-think-end", "this tokenizer has no single </think> token, so a thinking reply is prompted "
                                       "and validated, not constrained")

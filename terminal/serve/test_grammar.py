@@ -744,6 +744,97 @@ class GrammarDrafts(GrammarProtocol):
         GrammarProtocol.check_protocol(self, ev)
 
 
+class TekkenLikeTokenizer(MergedTokenizer):
+    """MergedTokenizer plus Mistral's end and thinking tokens (`</s>`, `[THINK]`, `[/THINK]`, CONTROL), as NemoChonk has."""
+    SPECIALS = MergedTokenizer.SPECIALS + ["</s>", "[THINK]", "[/THINK]"]
+
+    def __init__(self):
+        super().__init__()
+        self.token_types = [1] * 256 + [3] * len(server.ByteTokenizer.SPECIALS) + [4, 4] + [3, 3, 3] \
+            + [1] * len(MERGES) + [5] * N_PAD
+
+
+@unittest.skipUnless(HAVE, "llguidance and jsonschema are not installed")
+class NemochonkGrammar(GrammarProtocol):
+    """Mistral 5 NemoChonk (`strata-nemochonk --serve`, serve/nemochonk_kind.py): its GEN line carries only the keys
+    it takes, plus ` grammar=1` when the engine says token_mask=1; the thinking ends at `[/THINK]`."""
+
+    def setUp(self):
+        self.tok = TekkenLikeTokenizer()
+
+    def start(self, plans, mask=True, batch=0, drafts=None):
+        real = server.Service
+
+        def service(engine, *a, **kw):
+            engine.nemochonk_engine = True
+            return real(engine, *a, **kw)
+        with mock.patch.object(server, "Service", service):
+            super().start(plans, mask=mask, batch=batch, drafts=drafts)
+        self.assertTrue(self.svc.nemochonk)
+
+    def test_masks_hold_a_wrong_answer_to_the_schema(self):
+        super().test_masks_hold_a_wrong_answer_to_the_schema()
+
+    def test_a_right_answer_passes_through_unchanged(self):
+        self.start([self.plan(RIGHT + "</s>")])
+        code, reply = self.chat(temperature=0.7, seed=3)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        self.check_protocol(self.events())
+
+    def test_json_object(self):
+        self.start([self.plan('here you go: {"a": 1}', prefer=self.prefer())])
+        code, reply = self.chat(fmt={"type": "json_object"})
+        self.assertEqual(code, 200, reply)
+        self.assertIsInstance(json.loads(self.content(reply)), dict)
+        self.check_protocol(self.events())
+
+    def test_thinking_is_not_constrained(self):
+        text = "Let me think: a person.[/THINK]" + RIGHT + "</s>"
+        self.start([self.plan(text)])
+        code, reply = self.chat(reasoning_effort="high")
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(self.content(reply)), json.loads(RIGHT))
+        ev = self.events()
+        self.check_protocol(ev)
+        masks = [e for e in ev if e["kind"] == "mask"]
+        think = len(self.tok.greedy(b"Let me think: a person.")) + 1    # ... and the [/THINK] token
+        self.assertTrue(all(m["all"] for m in masks[:think]), "the thinking must not be masked")
+        self.assertFalse(any(m["all"] for m in masks[think:]), "the answer must be masked")
+
+    def test_plain_request_has_no_grammar(self):
+        self.start([self.plan("Hello.</s>")])
+        code, reply = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}],
+                                                          "reasoning_effort": "none", "max_tokens": 20})
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(self.content(reply), "Hello.")
+        ev = self.events()
+        self.assertFalse(ev[0]["grammar"])
+        self.check_protocol(ev, grammar_on=False)
+
+    def test_sampling_keys(self):
+        s = grammar.GrammarSession(None, 10, {1})
+        keys = server.StrataEngine.sampling_keys({"temperature": 0.5, grammar.SAMPLING_KEY: s}, nemochonk=True)
+        self.assertEqual(keys, " temperature=0.5 grammar=1")
+        self.assertEqual(server.StrataEngine.sampling_keys({"temperature": 0.5}, nemochonk=True), " temperature=0.5")
+
+    # the rest of GrammarProtocol is the Qwen form (its prompt, <|im_end|>, </think>): not run again here
+    test_random_walks_over_the_masks_always_validate = None
+    test_json_object_and_streaming = None
+    test_without_token_mask_the_old_path_runs = None
+    test_batch_slots_and_tools_keep_the_old_path = None
+    test_schema_in_prompt_off_leaves_the_prompt_alone_under_a_grammar = None
+    test_schema_in_prompt_off_gives_the_same_prompt_as_a_plain_request = None
+    test_schema_in_prompt_off_puts_the_schema_back_when_nothing_masks_the_answer = None
+    test_the_environment_turns_it_off_and_the_request_wins = None
+    test_schema_in_prompt_must_be_boolean = None
+    test_responses_route_schema_in_prompt_off = None
+    test_a_dead_end_ends_the_reply_cleanly = None
+    test_responses_route = None
+    test_status_says_grammar = None
+
+
 @unittest.skipUnless(HAVE, "llguidance and jsonschema are not installed")
 class GrammarSessionUnit(unittest.TestCase):
     def setUp(self):

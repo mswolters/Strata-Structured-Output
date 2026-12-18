@@ -120,6 +120,37 @@ class TestNemochonkTui(unittest.TestCase):
                     args = nemochonk_kind.engine_args(config)
                     self.assertEqual(args[args.index("--mtp") + 1], str(int(enabled)))
 
+    def test_tokenizer_written_from_the_gguf(self):
+        # serve needs the GGUF's Tekken tokenizer (tokenizer.ggml.pre tekken-num3): written once beside the model, the
+        # GGUF's own ids (the engine's), unless the config names a tokenizer folder
+        def s(text):
+            b = text.encode()
+            return struct.pack("<Q", len(b)) + b
+        tokens = ["<unk>", "<s>", "</s>", "[/THINK]", "a", "b", "ab", "Ġ"]
+        kv = [("tokenizer.ggml.model", struct.pack("<I", 8) + s("gpt2")),
+              ("tokenizer.ggml.pre", struct.pack("<I", 8) + s("tekken-num3")),
+              ("tokenizer.ggml.tokens", struct.pack("<IIQ", 9, 8, len(tokens)) + b"".join(s(t) for t in tokens)),
+              ("tokenizer.ggml.merges", struct.pack("<IIQ", 9, 8, 1) + s("a b")),
+              ("tokenizer.ggml.token_type", struct.pack("<IIQ", 9, 5, len(tokens)) + struct.pack("<8i", 3, 3, 3, 3, 1, 1, 1, 1)),
+              ("tokenizer.ggml.eos_token_id", struct.pack("<II", 4, 2))]
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf"
+            body = struct.pack("<4sIQQ", b"GGUF", 3, 0, len(kv)) + b"".join(s(k) + v for k, v in kv)
+            model.write_bytes(body + bytes(-len(body) % 32))
+            cfg = {"arch": "nemochonk", "args": ["--model", str(model)]}
+            out = nemochonk_kind.tokenizer_dir(cfg)
+            self.assertEqual(out, Path(directory) / nemochonk_kind.TOKENIZER_DIR)
+            self.assertIsNone(nemochonk_kind.tokenizer_dir({"arch": "nemochonk", "args": ["--model", directory]}))
+            self.assertTrue(server._ensure_shape_tokenizer(cfg, out))
+            vocab = json.loads((out / "vocab.json").read_text(encoding="utf-8"))
+            self.assertEqual(vocab, {t: i for i, t in enumerate(tokens)})
+            self.assertEqual(json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))["pre"], "tekken-num3")
+            import strata_tokenizer as ST
+            tok = ST.Tokenizer(tokens, (out / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                               json.loads((out / "token_type.json").read_text()), "tekken-num3")
+            self.assertEqual(tok.encode("ab b[/THINK]</s>", parse_special=True), [6, 7, 5, 3, 2])
+            self.assertEqual(nemochonk_kind.end_ids(tok), {2})
+
     def test_server_engine_args_routes_to_nemochonk_kind(self):
         gpus = [{"index": 0, "name": "RTX 3090", "compute_cap": "8.6", "vram_gb": 24}]
         cfg = nemochonk_family.build_run_config(

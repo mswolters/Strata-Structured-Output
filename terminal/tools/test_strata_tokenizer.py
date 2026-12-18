@@ -408,6 +408,16 @@ class PreTokenizerType(unittest.TestCase):
         for p in ("deepseek3", "deepseek-v3", "deepseek-llm", "deepseek41"):
             self.assertEqual(ST.pre_tokenizer_kind(p), "deepseek3", p)
 
+    def test_tekken_num3(self):
+        # Mistral 5 NemoChonk's GGUF: numbers in right-aligned groups of three, the o200k word arms without contractions,
+        # ignore_merges.  The ids of the real vocabulary matched llama.cpp's llama-tokenize on 10 mixed strings.
+        self.assertEqual(ST.pre_tokenizer_kind("tekken-num3"), "tekken-num3")
+        t = ST.Tokenizer(["a"], [], None, "tekken-num3")
+        self.assertTrue(t.ignore_merges)
+        self.assertEqual(t._split("1234567 12 HTTPServer iPhone"), ["1", "234", "567", " ", "12", " HTTPServer", " i", "Phone"])
+        self.assertEqual(t._split("x=12345;\n\n  y"), ["x", "=", "12", "345", ";\n\n", " ", " y"])
+        self.assertEqual(t._split("I'm"), ["I", "'m"])
+
     def test_qwen2_and_qwen35_differ_on_combining_marks(self):
         # The two rules are identical except `p{M}`: a combining mark groups with the letters under qwen35
         # and falls into the punctuation run under qwen2.  Pinning the difference is what keeps a future

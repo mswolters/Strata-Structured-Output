@@ -308,6 +308,29 @@ prompt (`cached=0`, 1,942 to 2,224 tokens, 3 to 6 s each). A park took 19 to 40 
 held with `--kv-resident 12288` and with `--kv-resident 1024` (a window smaller than the conversations). The answers
 were right in every run. They are not compared token for token: the engine is not bit-exact run to run (see above).
 
+### 7. Structured output (`response_format`, AMD HIP)
+
+When Strata's server (`serve/server.py`, `strata launch`) runs NemoChonk, a request with `response_format`
+`json_schema` or `json_object` gets an answer that matches the schema. The server builds the allowed next tokens with
+llguidance and sends them to the engine before every token (`GEN ... grammar=1`, one `MASK <hex>` line a token). The
+engine sets every other token's score to minus infinity before it picks one. The answer is still checked against the
+schema afterwards. The engine's INFO line says `token_mask=1` and `n_vocab=262144`.
+
+- AMD (HIP) builds only. A CUDA build refuses `grammar=1`, and the server then puts the schema in the prompt and checks
+  the answer, as before.
+- One token a step: MTP and lookup drafts are off for such a request. `grammar=2` (drafts under a grammar) is refused.
+- Thinking is free; the schema starts after `[/THINK]`.
+- The server needs the model's Tekken tokenizer. For a GGUF it writes it once from the GGUF into a folder
+  `strata-nemochonk-tokenizer` beside the model (or the config's `"tokenizer"` folder).
+- The engine's own HTTP server (`--port`) does not do this: it ignores `response_format`.
+
+Measured on an RX 9070 XT 16 GB (HIP, gfx1201), `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`, `--ctx 32768 --kv q8_0`:
+a schema with a constant (`"code": "zq-7781-xv"`) and an enum of odd words, the schema not in the prompt, came back
+with exactly that constant and one of the enum words; a `json_object` request gave an object. On the engine alone, a
+greedy reply with a mask that allows every token was token for token the reply without a grammar, and a plain request
+after grammar requests gave the same tokens as before them. Decode under a grammar ran at 39.8 to 42.1 tok/s (replies
+of 44 to 146 tokens).
+
 ---
 
 ## Verification & Quality Gates

@@ -82,6 +82,51 @@ def model_path(cfg: dict) -> Path | None:
     return None
 
 
+TOKENIZER_DIR = "strata-nemochonk-tokenizer"
+
+
+def tokenizer_dir(cfg: dict | None) -> Path | None:
+    """Where serve keeps the tokenizer of a NemoChonk GGUF (Tekken, `tokenizer.ggml.pre` tekken-num3): a folder beside
+    the model, written once from the GGUF.  None for a model that is not a GGUF file."""
+    cfg = cfg or {}
+    p = model_path(cfg)
+    if p is None or p.suffix.lower() != ".gguf":
+        return None
+    if not p.is_absolute():
+        p = Path(str(cfg.get("cwd") or ".")) / p
+    return p.parent / TOKENIZER_DIR
+
+
+def write_tokenizer(cfg: dict | None, out: Path) -> bool:
+    """Write the GGUF's tokenizer (vocab.json, merges.txt, token_type.json, tokenizer.json) into `out`.  The ids are the
+    GGUF's own, the ones the engine reads and writes (vocab 262144)."""
+    import shutil
+    import sys
+    import tempfile
+
+    cfg = cfg or {}
+    p = model_path(cfg)
+    if p is None or p.suffix.lower() != ".gguf":
+        return False
+    if not p.is_absolute():
+        p = Path(str(cfg.get("cwd") or ".")) / p
+    if not p.is_file():
+        return False
+    tools = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import strata_tokenizer as ST
+
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        ST.extract(p, tmp)
+        if out.exists():
+            shutil.rmtree(out)
+        shutil.move(str(Path(tmp) / "tokenizer"), str(out))
+    return (out / "vocab.json").is_file()
+
+
 def refuse(engine, req: dict) -> None:
     """Refuse request options `strata-nemochonk` does not support (HTTP 400 before send)."""
     if getattr(engine, "nemochonk_engine", False) is not True:

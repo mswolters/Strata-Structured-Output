@@ -1563,7 +1563,7 @@ class StrataEngine:
             seed = sampling.get("seed")
             if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
                 keys += f" seed={seed}"
-            return keys
+            return keys + grammar_api.request_key(sampling)   # response_format: grammar=1 (INFO token_mask=1, HIP)
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
             # or a penalty is refused with a 400 before this: ling32_kind.refuse)
@@ -9967,6 +9967,14 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         return True
     if not isinstance(cfg, dict):
         return False
+    if nemochonk_kind.is_nemochonk(cfg):                 # Mistral 5 NemoChonk: the GGUF's Tekken tokenizer (serve/nemochonk_kind.py)
+        try:
+            if nemochonk_kind.write_tokenizer(cfg, tpath):
+                print(f"[strata] generated missing tokenizer from the NemoChonk GGUF -> {tpath}", flush=True)
+                return True
+        except Exception as e:                          # noqa: BLE001
+            print(f"[strata] could not write the NemoChonk tokenizer to {tpath}: {e}", flush=True)
+        return False
     is_hy4 = hy4_kind.is_hy4(cfg)
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
@@ -10286,6 +10294,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
+    elif nemochonk_kind.is_nemochonk(cfg) and a.tokenizer == ap.get_default("tokenizer") and nemochonk_kind.tokenizer_dir(cfg):
+        a.tokenizer = str(nemochonk_kind.tokenizer_dir(cfg))   # NemoChonk GGUF: its Tekken tokenizer, written beside it
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
