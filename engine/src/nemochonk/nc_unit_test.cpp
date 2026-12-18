@@ -2669,6 +2669,156 @@ static bool test_prefill_stream_stager() {
     return ok;
 }
 
+// --prefill-lend: buffers carved from the last bands of a banded expert cache, the experts in them marked as not in
+// VRAM while lent and copied back afterwards; a grouped MXFP4 expert call with its activations in lent slots gives
+// the same result as with its own allocations, and the slots that were not lent keep their bytes.
+static bool test_prefill_lend_slots() {
+    std::mt19937 rng(9090);
+    const int T = 24, L = 768, I = 1024;
+    const size_t w1p_b = (size_t)I * (L / 2), w1s_b = (size_t)I * (L / 32);
+    const size_t w2p_b = (size_t)L * (I / 2), w2s_b = (size_t)L * (I / 32);
+    const int NL = 3, E = 8, BANDS = 6;
+    const size_t eb[NL] = {w1p_b + w1s_b + w2p_b + w2s_b, 3000, 4100};
+    size_t off[NL], band = 0;
+    for (int l = 0; l < NL; ++l) { off[l] = band; band += (eb[l] + 255u) & ~size_t(255); }
+
+    std::vector<std::vector<uint8_t>> host(NL);
+    for (int l = 0; l < NL; ++l) {
+        host[l].resize((size_t)E * eb[l]);
+        for (int e = 0; e < E; ++e) {
+            uint8_t* b = host[l].data() + (size_t)e * eb[l];
+            for (size_t i = 0; i < eb[l]; ++i) b[i] = (uint8_t)(rng() & 0xFF);
+            if (l == 0) {
+                for (size_t i = 0; i < w1s_b; ++i) b[w1p_b + i] = (uint8_t)(122 + rng() % 5);
+                for (size_t i = 0; i < w2s_b; ++i) b[w1p_b + w1s_b + w2p_b + i] = (uint8_t)(122 + rng() % 5);
+            }
+        }
+    }
+    uint8_t* arena = nullptr;
+    cudaMalloc(&arena, (size_t)BANDS * band);
+    auto slot_ptr = [&](int l, int s) { return arena + (size_t)s * band + off[l]; };
+    std::vector<std::vector<int>> s2e(NL), e2s(NL);
+    std::vector<std::vector<uint64_t>> lu(NL);
+    std::vector<std::vector<std::pair<int, int>>> lent(NL);
+    for (int l = 0; l < NL; ++l) {
+        s2e[l].assign(BANDS, -1); e2s[l].assign(E, -1); lu[l].assign(BANDS, 1);
+        for (int s = 0; s < BANDS; ++s) {
+            const int e = (s * 3 + l) % E;   // a different expert order per layer
+            s2e[l][(size_t)s] = e; e2s[l][(size_t)e] = s;
+            cudaMemcpy(slot_ptr(l, s), host[l].data() + (size_t)e * eb[l], eb[l], cudaMemcpyHostToDevice);
+        }
+    }
+    const int x_slot = 1;   // layer 0's expert in slot 1 (not lent) is the one the grouped call reads
+    const int x_e = s2e[0][x_slot];
+
+    // The buffers of the grouped call: bf16 latent, bf16 intermediate, fp32 accumulator, groups, tokens, weights.
+    auto carve = [&](NcBufCarver& c, __nv_bfloat16*& lat, __nv_bfloat16*& inter, float*& acc, GpuExpertGroup*& grp,
+                     int32_t*& tok, float*& wt) {
+        lat = c.take<__nv_bfloat16>((size_t)T * L); inter = c.take<__nv_bfloat16>((size_t)T * I);
+        acc = c.take<float>((size_t)T * L); grp = c.take<GpuExpertGroup>(1);
+        tok = c.take<int32_t>(T); wt = c.take<float>(T);
+    };
+    NcBufCarver sizer;
+    __nv_bfloat16 *lat, *inter; float* acc; GpuExpertGroup* grp; int32_t* tok; float* wt;
+    carve(sizer, lat, inter, acc, grp, tok, wt);
+    const size_t gap = 4096;
+    const int k = nc_lend_bands(sizer.used + gap, band);
+    const int first = BANDS - k;
+    bool ok = (k >= 1 && k < BANDS - x_slot);
+
+    std::vector<__nv_bfloat16> h_lat((size_t)T * L);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    for (auto& v : h_lat) v = __float2bfloat16(nd(rng));
+    std::vector<int32_t> h_tok(T);
+    std::vector<float> h_wt(T);
+    for (int t = 0; t < T; ++t) { h_tok[(size_t)t] = t; h_wt[(size_t)t] = 0.2f + 0.03f * (float)t; }
+    const uint8_t* xw = slot_ptr(0, x_slot);
+    GpuExpertGroup hg{xw, xw + w1p_b, xw + w1p_b + w1s_b, xw + w1p_b + w1s_b + w2p_b, 0, T};
+    auto run = [&](std::vector<float>& out) {
+        cudaMemcpy(lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(tok, h_tok.data(), (size_t)T * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(wt, h_wt.data(), (size_t)T * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(grp, &hg, sizeof(hg), cudaMemcpyHostToDevice);
+        cudaMemset(acc, 0, (size_t)T * L * 4);
+        nc_mxfp4_experts_gpu_grouped(lat, grp, 1, tok, wt, inter, acc, L, I, 16.0f, 0);
+        cudaDeviceSynchronize();
+        out.resize((size_t)T * L);
+        cudaMemcpy(out.data(), acc, out.size() * 4, cudaMemcpyDeviceToHost);
+    };
+
+    // Reference: the buffers in their own allocation.
+    uint8_t* own = nullptr;
+    cudaMalloc(&own, sizer.used);
+    NcBufCarver oc; oc.base = own;
+    carve(oc, lat, inter, acc, grp, tok, wt);
+    std::vector<float> ref;
+    run(ref);
+
+    // Lend the last k bands.
+    for (int l = 0; l < NL; ++l) nc_lend_slots(s2e[l], e2s[l], lu[l], first, BANDS, lent[l]);
+    bool inval = true;
+    for (int l = 0; l < NL; ++l)
+        for (int s = 0; s < BANDS; ++s) {
+            const int e = (s * 3 + l) % E;
+            if (s >= first) inval &= (s2e[l][(size_t)s] == -1 && e2s[l][(size_t)e] == -1);
+            else            inval &= (s2e[l][(size_t)s] == e && e2s[l][(size_t)e] == s);
+        }
+    inval &= ((int)lent[0].size() == k);
+    uint8_t* lbase = arena + (size_t)first * band;
+    cudaMemset(lbase, 0xFF, (size_t)k * band);   // leftover scratch, as a prompt leaves it
+    cudaMemset(lbase, 0, gap);
+    NcBufCarver lc; lc.base = lbase + gap;
+    carve(lc, lat, inter, acc, grp, tok, wt);
+    const bool inside = (lc.used + gap <= (size_t)k * band) && (uint8_t*)lat >= lbase + gap &&
+                        (uint8_t*)wt + (size_t)T * 4 <= arena + (size_t)BANDS * band;
+    std::vector<float> got;
+    run(got);
+    double dot = 0, na = 0, nb = 0;
+    for (size_t i = 0; i < ref.size(); ++i) { dot += (double)ref[i] * got[i]; na += (double)ref[i] * ref[i]; nb += (double)got[i] * got[i]; }
+    const double cos_v = dot / (std::sqrt(na * nb) + 1e-30);
+
+    // The slots that were not lent keep their bytes.
+    bool kept = true;
+    for (int l = 0; l < NL; ++l)
+        for (int s = 0; s < first; ++s) {
+            std::vector<uint8_t> back(eb[l]);
+            cudaMemcpy(back.data(), slot_ptr(l, s), eb[l], cudaMemcpyDeviceToHost);
+            kept &= (std::memcmp(back.data(), host[l].data() + (size_t)s2e[l][(size_t)s] * eb[l], eb[l]) == 0);
+        }
+
+    // Return: an expert promoted elsewhere meanwhile is not copied back; the others are, byte for byte.
+    const int moved_e = lent[2].back().second, moved_from = lent[2].back().first;
+    const int spare = (s2e[2][0] >= 0) ? s2e[2][0] : -1;
+    e2s[2][(size_t)spare] = -1; s2e[2][0] = moved_e; e2s[2][(size_t)moved_e] = 0;   // slot 0 now holds moved_e
+    bool restored = true;
+    size_t n_copies = 0;
+    for (int l = 0; l < NL; ++l) {
+        const auto copies = nc_return_slots(s2e[l], e2s[l], lu[l], lent[l]);
+        n_copies += copies.size();
+        for (const auto& se : copies)
+            cudaMemcpy(slot_ptr(l, se.first), host[l].data() + (size_t)se.second * eb[l], eb[l], cudaMemcpyHostToDevice);
+        restored &= lent[l].empty();
+    }
+    restored &= (s2e[2][(size_t)moved_from] == -1 && e2s[2][(size_t)moved_e] == 0);
+    restored &= (n_copies == (size_t)(NL * k - 1));
+    for (int l = 0; l < NL; ++l)
+        for (int s = first; s < BANDS; ++s) {
+            const int e = s2e[l][(size_t)s];
+            if (e < 0) continue;
+            std::vector<uint8_t> back(eb[l]);
+            cudaMemcpy(back.data(), slot_ptr(l, s), eb[l], cudaMemcpyDeviceToHost);
+            restored &= (e2s[l][(size_t)e] == s) &&
+                        (std::memcmp(back.data(), host[l].data() + (size_t)e * eb[l], eb[l]) == 0);
+        }
+    cudaFree(own);
+    cudaFree(arena);
+    ok &= inval && inside && kept && restored && cos_v > 0.9999999 && x_e >= 0;
+    std::printf("[%s] Prefill lend: %d of %d bands lent (%zu B buffers), invalidated=%d inside=%d kept=%d restored=%d, "
+                "grouped MXFP4 lent vs own cos=%.9f\n", ok ? "PASS" : "FAIL", k, BANDS, sizer.used, (int)inval,
+                (int)inside, (int)kept, (int)restored, cos_v);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2716,6 +2866,7 @@ int main() {
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
     ok &= test_prefill_stream_stager();
+    ok &= test_prefill_lend_slots();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

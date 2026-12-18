@@ -53,6 +53,9 @@ struct NcEngineOpts {
     int prefill_stream_slots = 0;       // --prefill-stream-slots N: VRAM staging slots, one expert each (0 = auto)
     int prefill_cpu_share = -1;         // --prefill-cpu-share 0|1: the CPU computes the experts with the fewest tokens
                                         // of a streamed chunk beside the GPU (-1 = auto)
+    int prefill_lend = 1;               // --prefill-lend 0|1: a prompt chunk's working buffers borrow the tail slots of
+                                        // the expert cache while the prompt is read and give them back for decode (1),
+                                        // or are allocated for the whole chunk at load (0, as before)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -79,6 +82,10 @@ struct NcStats {
     uint64_t pf_stream_bytes = 0;       // ... their bytes
     uint64_t pf_stream_tasks = 0;       // token-expert pairs computed on the GPU from the staging slots
     uint64_t pf_cpu_tasks = 0;          // token-expert pairs of streamed chunks left to the CPU (the CPU share)
+    uint64_t pf_loans = 0;              // --prefill-lend: prompts that borrowed expert cache slots
+    uint64_t pf_loan_slots = 0;         // ... slots per MoE layer they borrowed (summed)
+    uint64_t pf_restored = 0;           // ... experts copied back into the slots afterwards
+    uint64_t pf_restored_bytes = 0;     // ... their bytes
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
@@ -87,6 +94,7 @@ struct NcStats {
         elastic_borrows = elastic_returns = 0;
         kv_stream_vram_rows = kv_stream_host_rows = kv_stream_host_bytes = 0;
         pf_stream_uploads = pf_stream_bytes = pf_stream_tasks = pf_cpu_tasks = 0;
+        pf_loans = pf_loan_slots = pf_restored = pf_restored_bytes = 0;
     }
 };
 
@@ -359,6 +367,14 @@ inline void nc_print_pf_stream_line(const NcStats& st, const char* prefix) {
                  (unsigned long long)st.pf_stream_tasks, (unsigned long long)st.pf_cpu_tasks);
 }
 
+// One line: what the prompts borrowed from the expert cache (--prefill-lend).
+inline void nc_print_pf_lend_line(const NcStats& st, const char* prefix) {
+    if (st.pf_loans == 0) return;
+    std::fprintf(stderr, "%s prompt buffers: %llu loans (%llu slots per MoE layer), %llu experts copied back (%.1f MiB)\n",
+                 prefix, (unsigned long long)st.pf_loans, (unsigned long long)st.pf_loan_slots,
+                 (unsigned long long)st.pf_restored, (double)st.pf_restored_bytes / (1024.0 * 1024.0));
+}
+
 // --prefill-cpu-share: of the experts a streamed chunk uploads (`counts`: tokens per expert), pick those the CPU
 // computes instead. The CPU's time grows with tokens, the upload's with experts: take the experts with the fewest
 // tokens while the CPU's estimated time stays below the GPU's for the rest. `cpu_us_per_task` is the CPU's cost of
@@ -485,6 +501,67 @@ inline void nc_split_group_pieces(Group* groups, int n_groups, int n_tasks, int 
         cur.n_tasks += c;
     }
     pieces.push_back(cur);
+}
+
+// --prefill-lend: lays buffers out back to back from `base` (256-byte aligned). With base == nullptr it only counts
+// the bytes, so the same code sizes a set of buffers and then carves it out of one allocation or out of lent slots.
+struct NcBufCarver {
+    uint8_t* base = nullptr;
+    size_t   used = 0;
+    template <typename T>
+    T* take(size_t count) {
+        if (count == 0) return nullptr;
+        const size_t off = (used + 255u) & ~size_t(255);
+        used = off + count * sizeof(T);
+        return base ? reinterpret_cast<T*>(base + off) : nullptr;
+    }
+};
+
+// --prefill-lend: the expert cache is one allocation laid out in bands: band s holds slot s of every MoE layer, so
+// slot s of layer i sits at s * band_bytes + layer_off[i]. The last k bands are then one contiguous range of
+// k * band_bytes bytes; lending it takes the k coldest slots of every layer (slots are filled hottest first).
+// Returns how many bands `bytes` needs.
+inline int nc_lend_bands(size_t bytes, size_t band_bytes) {
+    if (bytes == 0 || band_bytes == 0) return 0;
+    return (int)((bytes + band_bytes - 1) / band_bytes);
+}
+
+// Marks the experts in slots [first, n_slots) as not in VRAM and records (slot, expert) in `lent`, so they can be
+// copied back after the prompt. Slots that are already empty are skipped.
+inline void nc_lend_slots(std::vector<int>& slot_to_expert, std::vector<int>& expert_to_slot,
+                          std::vector<uint64_t>& slot_last_use, int first, int n_slots,
+                          std::vector<std::pair<int, int>>& lent) {
+    if (first < 0) first = 0;
+    for (int s = first; s < n_slots && s < (int)slot_to_expert.size(); ++s) {
+        const int e = slot_to_expert[(size_t)s];
+        if (e >= 0) {
+            lent.emplace_back(s, e);
+            if ((size_t)e < expert_to_slot.size() && expert_to_slot[(size_t)e] == s) expert_to_slot[(size_t)e] = -1;
+            slot_to_expert[(size_t)s] = -1;
+        }
+        if ((size_t)s < slot_last_use.size()) slot_last_use[(size_t)s] = 0;
+    }
+}
+
+// The other half: puts each lent expert back in its slot unless the slot was refilled meanwhile or the expert was
+// promoted into another slot during the prompt. Returns the (slot, expert) pairs whose bytes the caller must copy
+// back into the slot; clears `lent`.
+inline std::vector<std::pair<int, int>> nc_return_slots(std::vector<int>& slot_to_expert, std::vector<int>& expert_to_slot,
+                                                        std::vector<uint64_t>& slot_last_use,
+                                                        std::vector<std::pair<int, int>>& lent) {
+    std::vector<std::pair<int, int>> copies;
+    copies.reserve(lent.size());
+    for (const auto& se : lent) {
+        const int s = se.first, e = se.second;
+        if (s < 0 || (size_t)s >= slot_to_expert.size() || e < 0 || (size_t)e >= expert_to_slot.size()) continue;
+        if (slot_to_expert[(size_t)s] >= 0 || expert_to_slot[(size_t)e] >= 0) continue;
+        slot_to_expert[(size_t)s] = e;
+        expert_to_slot[(size_t)e] = s;
+        if ((size_t)s < slot_last_use.size()) slot_last_use[(size_t)s] = 1;
+        copies.push_back(se);
+    }
+    lent.clear();
+    return copies;
 }
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.

@@ -161,7 +161,8 @@ attention and the experts already in VRAM. The CPU still takes the experts that 
 finish them before the GPU finishes the rest (`--prefill-cpu-share`). Decode does not change.
 
 - On by default. `--prefill-stream 0` gives the old path.
-- The default chunk with streaming is 2048 tokens (1024 on a card with less than 8 GiB free). `--chunk` still sets it.
+- The default chunk with streaming is 8192 tokens on one GPU (see "Prompt buffers" below; 2048, or 1024 on a card
+  with less than 8 GiB free, with `--prefill-lend 0` or on more than one GPU). `--chunk` still sets it.
 - Chunks of 256 tokens or more upload (`--prefill-stream-min`). Shorter ones use the CPU as before.
 - The uploads use 48 VRAM slots (153 MiB), taken from the expert cache (`--prefill-stream-slots`).
 - The experts in RAM are page-locked at load so that uploads run at full PCIe speed. This took about 2 s for 44.6 GiB.
@@ -195,6 +196,57 @@ Quality: the engine is not bit-exact run to run (float atomics), so the old and 
 that noise, on a 3,659-token prompt (`--chunk 2048 --overlap 0 --promote 0 --expert-profile off --dump-taps`). Two
 runs of the old path: cosine 0.99759 on the final hidden states, 0.99951 on the logits. Old against new:
 0.99754 and 0.99905 (0.99756 and 0.99879 against the second old run). The top token was the same in all runs.
+
+#### Prompt buffers borrowed from the expert cache (`--prefill-lend`)
+
+A prompt chunk needs working buffers of about 0.4 MiB per token (3.2 GiB for 8192 tokens). They used to be
+allocated at load, before the expert cache, and stayed allocated during decode. So a bigger chunk read the prompt
+faster but left fewer experts in VRAM for decode: at `--chunk 16384`, 3% of the experts instead of 16%, and decode
+fell from 43 to 32 tok/s.
+
+Now they work like Strata's main engine. The expert cache takes that VRAM too. When a prompt is read, its buffers
+are taken from the cache's last slots in every MoE layer (the coldest experts; the slots are filled hottest first),
+sized for that prompt's own chunk, so a short prompt borrows little. Those experts count as not in VRAM while they
+are lent: the prompt uploads them like the others. After the prompt's last chunk, before decode, they are copied back
+from RAM. Steps of up to 256 tokens (decode, MTP and lookup checks, short follow-up turns) never borrow: they have
+their own 220 MiB.
+
+- On by default on one GPU. `--prefill-lend 0` gives the old path. More than one GPU and `--elastic` keep the old path.
+- The default chunk is now 8192 tokens. When the cache is small, the auto chunk shrinks so that a prompt borrows at
+  most 3/4 of it; when not even 256 tokens fit, the old path is used.
+- The load log says what a prompt may borrow, and each request what it borrowed:
+
+```
+[nc] prompt buffers: a 8192-token chunk borrows up to 37 of 86 expert slots per MoE layer (3.22 GiB) while the prompt is read; steps of up to 256 tokens use their own 220 MiB
+[bench pp] prompt buffers: 1 loans (37 slots per MoE layer), 1035 experts copied back (3299.1 MiB)
+```
+
+Measured on an RX 9070 XT 16 GB (HIP, gfx1201, PCIe 4.0), Ryzen 7 5800X3D, 62 GB RAM,
+`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`, `--vram-reserve-gb 3 --ctx 20000 --kv q8_0 --promote 3 --bench --pp 16384
+--tg 32`, one run each. "Before" is the previous build, run earlier the same day.
+
+| Chunk | Prompt 16K before (tok/s) | Prompt 16K now | Decode before (tok/s) | Decode now | Decode VRAM hits before | now | Experts in VRAM in decode, before | now |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1024 | 664 | - | 42.8 | - | 59.2% | - | 16.0% | - |
+| 2048 | 716 | 654 | 42.7 | 42.9 | 58.9% | 59.6% | 15.4% | 16.8% |
+| 4096 | 742 | 676 | 39.6 | 42.5 | 56.3% | 59.5% | 13.7% | 16.8% |
+| 8192 (new default) | 708 | 745 | 38.6 | 41.9 | 50.6% | 59.4% | 10.2% | 16.8% |
+| 16384 | 663 | 718 | 31.9 | 43.2 | 27.4% | 58.9% | 3.1% | 16.8% |
+
+Decode now keeps its experts whatever the chunk. Prompt speed moves by a few percent between runs on this machine:
+a same-day run of the new build with `--prefill-lend 0 --chunk 2048` read the prompt at 685 tok/s (decode 41.8
+tok/s, 58.5% hits). With 2048 the prompt borrows one band more than its buffers need plus the 220 MiB of the short
+steps, so it reads with 4 fewer experts per layer than before. The time to copy the experts back (3.2 GiB at 8192,
+6.4 GiB at 16384) is counted in the prompt time. 8192 was the fastest chunk, so it is the new default.
+
+Also checked with it: `--kv-resident 1024` (`--pp 16384`: 705 tok/s, decode 41.4 tok/s), an HTTP conversation (an
+8,683-token prompt read at 571 tok/s, then two short turns that reused it from the prefix cache; correct answers,
+decode 40.2, 42.9 and 33.4 tok/s, the last one over 8 tokens), and MTP with a picture (`--mtp-gguf`, `--mmproj`, `--image`; a correct description, MTP accepted 35%). The
+picture request took 187 s before the first token on this run, with 4 GB of RAM free; it was not compared with the
+old build. Quality: on a 3,685-token prompt (`--chunk 4096 --overlap 0 --promote 0 --expert-profile off
+--dump-taps`) the new build against the old one with the same experts in VRAM differed as much as two runs of the
+old build with 71 and 68 experts per layer (cosine at the final hidden states: mean 0.9967 against 0.9970); the
+first 6 layers matched to 0.9994 and the answer was the same.
 
 What limits it now (`NC_PF_PROFILE=1` prints GPU time per part of each chunk): in a 4096-token chunk, the GDP
 layers took about 2.9 s, the experts 2.6 to 2.9 s, the shared expert 0.6 s and DSA 0.45 s. PCIe was not the limit:
