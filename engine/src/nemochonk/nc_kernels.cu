@@ -3766,6 +3766,15 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
 }
 
+__global__ void k_apply_token_mask_f32(float* __restrict__ logits, int V, const uint32_t* __restrict__ mask) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < V && ((mask[i >> 5] >> (i & 31)) & 1u) == 0) logits[i] = -INFINITY;
+}
+
+void nc_apply_token_mask_f32(float* logits, int V, const uint32_t* d_mask, cudaStream_t stream) {
+    k_apply_token_mask_f32<<<(V + 255) / 256, 256, 0, stream>>>(logits, V, d_mask);
+}
+
 __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
     uint64_t z = seed ^ ((uint64_t)idx * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;

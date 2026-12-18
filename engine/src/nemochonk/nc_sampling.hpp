@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,6 +34,55 @@ struct NcSamplingDist {
     double total = 0.0;    // sum of w
     bool greedy = false;   // deterministic ids[0]: temperature <= 0, or no candidate survived the min_p cut
 };
+
+// Structured output (--serve, GEN ... grammar=1): a per-step token mask from Strata's server.  Bit v of word v / 32 set =
+// token v allowed; ceil(V / 32) words.  The engine sets every refused token's logit to -inf before it samples, so the
+// greedy, Gumbel, candidate-filter and CPU paths all draw from the allowed tokens only.
+inline int nc_token_mask_words(int V) { return (V + 31) / 32; }
+
+// The hex of a `MASK <hex>` line -> `words` uint32 words.  The hex is the mask's bytes in memory order (words
+// little-endian), 8 digits a word, either case; spaces around it are allowed, nothing else.  `V`: the vocabulary;
+// bits past it must be clear and at least one token must be allowed.
+inline bool nc_parse_token_mask_hex(const std::string& line, int V, std::vector<uint32_t>& out, std::string& err) {
+    const int words = nc_token_mask_words(V);
+    size_t a = line.compare(0, 4, "MASK") == 0 ? 4 : 0, b = line.size();
+    while (a < b && line[a] == ' ') ++a;
+    while (b > a && line[b - 1] == ' ') --b;
+    if (b - a != (size_t)words * 8) {
+        err = "MASK: expected " + std::to_string((long long)words * 8) + " hex digits (" + std::to_string(words) +
+              " little-endian uint32 words), got " + std::to_string((long long)(b - a));
+        return false;
+    }
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.assign((size_t)words, 0u);
+    bool any = false;
+    for (int w = 0; w < words; ++w) {
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {   // byte k of word w: bits 8k .. 8k + 7
+            const char* c = line.data() + a + (size_t)w * 8 + (size_t)k * 2;
+            const int hi = nib(c[0]), lo = nib(c[1]);
+            if (hi < 0 || lo < 0) { err = "MASK: a character that is not a hex digit"; return false; }
+            v |= (uint32_t)(hi * 16 + lo) << (8 * k);
+        }
+        out[(size_t)w] = v;
+        any = any || v != 0;
+    }
+    if ((V & 31) != 0 && (out.back() >> (V & 31)) != 0) { err = "MASK: bits set past the vocabulary"; return false; }
+    if (!any) { err = "MASK: no token allowed"; return false; }
+    return true;
+}
+
+inline bool nc_token_allowed(const uint32_t* mask, int v) { return ((mask[v >> 5] >> (v & 31)) & 1u) != 0; }
+
+// The host form of the device kernel (nc_apply_token_mask_f32): refused tokens' logits -> -inf.
+inline void nc_apply_token_mask_host(float* logits, int V, const uint32_t* mask) {
+    for (int v = 0; v < V; ++v) if (!nc_token_allowed(mask, v)) logits[v] = -INFINITY;
+}
 
 inline int nc_argmax_logits(const float* logits, int V) {
     int best = 0;

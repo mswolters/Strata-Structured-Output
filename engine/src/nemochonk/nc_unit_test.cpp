@@ -7,6 +7,7 @@
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 
+#include <cctype>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -1638,6 +1639,120 @@ static bool test_gpu_sampling() {
     return pass;
 }
 
+// Structured output (--serve grammar=1): the MASK line parser and the token mask on the GPU sampling paths (argmax,
+// Gumbel, candidate filter) and the host sampler.  The best logit is a refused token; only allowed ones may come out.
+static bool test_token_mask() {
+    bool pass = true;
+    auto hex_of = [](const std::vector<uint32_t>& m) {
+        static const char* dg = "0123456789abcdef";
+        std::string h = "MASK ";
+        for (uint32_t w : m)
+            for (int k = 0; k < 4; ++k) {
+                const unsigned b = (w >> (8 * k)) & 0xFFu;
+                h += dg[b >> 4];
+                h += dg[b & 15];
+            }
+        return h;
+    };
+    const int V = 262144;
+    const int allowed[] = {5, 100, 200, 262143};
+    std::vector<uint32_t> mask((size_t)nc_token_mask_words(V), 0u);
+    for (int a : allowed) mask[(size_t)(a >> 5)] |= 1u << (a & 31);
+    std::vector<uint32_t> got;
+    std::string err;
+    if (!nc_parse_token_mask_hex(hex_of(mask) + "  ", V, got, err) || got != mask) {
+        std::printf("  token mask: round trip failed (%s)\n", err.c_str());
+        pass = false;
+    }
+    std::string up = hex_of(mask);
+    for (size_t i = 5; i < up.size(); ++i) up[i] = (char)std::toupper((unsigned char)up[i]);
+    if (!nc_parse_token_mask_hex(up, V, got, err) || got != mask) { std::printf("  token mask: upper case refused\n"); pass = false; }
+    // refused: wrong length, a non-hex digit, nothing allowed, bits past a vocabulary that is not a multiple of 32
+    std::string bad = hex_of(mask);
+    if (nc_parse_token_mask_hex(bad.substr(0, bad.size() - 8), V, got, err)) { std::printf("  token mask: short line taken\n"); pass = false; }
+    bad[10] = 'g';
+    if (nc_parse_token_mask_hex(bad, V, got, err)) { std::printf("  token mask: non-hex taken\n"); pass = false; }
+    if (nc_parse_token_mask_hex(hex_of(std::vector<uint32_t>(mask.size(), 0u)), V, got, err)) { std::printf("  token mask: empty mask taken\n"); pass = false; }
+    if (nc_parse_token_mask_hex(hex_of({0x1u, 0x0u, 0x0u, 0x10u}), 100, got, err)) { std::printf("  token mask: padding bit taken\n"); pass = false; }
+    if (!nc_parse_token_mask_hex(hex_of({0x1u, 0x0u, 0x0u, 0x8u}), 100, got, err)) { std::printf("  token mask: token 99 refused\n"); pass = false; }
+
+    // logits: refused tokens 7 (best) and 8 high, the allowed ones below them; 100 and 200 tie as the best allowed
+    std::vector<float> h_logits((size_t)V, -5.0f);
+    h_logits[7] = 30.0f;
+    h_logits[8] = 25.0f;
+    h_logits[100] = 10.0f;
+    h_logits[200] = 10.0f;
+    h_logits[5] = 9.5f;
+    h_logits[262143] = -40.0f;
+
+    // host sampler (the prefill's CPU path)
+    std::vector<float> hm = h_logits;
+    nc_apply_token_mask_host(hm.data(), V, mask.data());
+    std::mt19937_64 rng(11);
+    int host_bad = 0;
+    for (float mp : {0.0f, 0.05f})
+        for (int i = 0; i < 400; ++i) {
+            const int id = nc_sample_logits(hm.data(), V, NcSamplingParams{1.0f, 1.0f, mp, 0}, rng);
+            if (!nc_token_allowed(mask.data(), id)) host_bad++;
+        }
+    const int host_greedy = nc_argmax_logits(hm.data(), V);
+
+    float* d_logits = nullptr;
+    float* d_max_val = nullptr;
+    uint32_t* d_mask = nullptr;
+    int32_t* d_out_id = nullptr;
+    int32_t* d_cand_cnt = nullptr;
+    float* d_cand_val = nullptr;
+    int32_t* d_cand_id = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max_val, 64 * sizeof(float));
+    cudaMalloc(&d_mask, mask.size() * sizeof(uint32_t));
+    cudaMalloc(&d_out_id, 64 * sizeof(int32_t));
+    cudaMalloc(&d_cand_cnt, sizeof(int32_t));
+    cudaMalloc(&d_cand_val, 1024 * sizeof(float));
+    cudaMalloc(&d_cand_id, (1024 + 64) * sizeof(int32_t));
+    cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    int32_t unmasked = -1, greedy = -1;
+    nc_argmax_f32(d_logits, V, d_out_id, d_max_val, nullptr);
+    cudaMemcpy(&unmasked, d_out_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    nc_apply_token_mask_f32(d_logits, V, d_mask, nullptr);
+    std::vector<float> back((size_t)V);
+    cudaMemcpy(back.data(), d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost);
+    nc_argmax_f32(d_logits, V, d_out_id, d_max_val, nullptr);
+    cudaMemcpy(&greedy, d_out_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    int gpu_bad = 0, c100 = 0, c200 = 0, c5 = 0;
+    for (uint64_t sd = 1; sd <= 300; ++sd) {
+        nc_sample_gumbel_f32(d_logits, V, 1.0f, sd <= 150 ? 0.0f : 0.05f, sd * 7919ULL, d_out_id, d_max_val, nullptr);
+        int32_t id = -1;
+        cudaMemcpy(&id, d_out_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        if (id == 100) c100++;
+        else if (id == 200) c200++;
+        else if (id == 5) c5++;
+        else if (!nc_token_allowed(mask.data(), id)) gpu_bad++;
+    }
+    nc_filter_logits_f32(d_logits, V, 1.0f, 0.05f, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr);
+    int32_t cnt = -1;
+    cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    std::vector<int32_t> cids((size_t)std::max(0, std::min(cnt, 1024)));
+    if (!cids.empty()) cudaMemcpy(cids.data(), d_cand_id, cids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    for (int32_t c : cids) if (!nc_token_allowed(mask.data(), c)) gpu_bad++;
+    cudaFree(d_logits); cudaFree(d_max_val); cudaFree(d_mask); cudaFree(d_out_id);
+    cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
+
+    int kernel_bad = 0;   // the device kernel == the host form, bit for bit
+    for (int v = 0; v < V; ++v) {
+        const bool same = std::isinf(hm[(size_t)v]) ? (std::isinf(back[(size_t)v]) && back[(size_t)v] < 0) : back[(size_t)v] == hm[(size_t)v];
+        if (!same) kernel_bad++;
+    }
+    pass = pass && unmasked == 7 && greedy == 100 && host_greedy == 100 && host_bad == 0 && gpu_bad == 0 && kernel_bad == 0 &&
+           c100 > 50 && c200 > 50 && c5 > 10 && cnt == 3;
+    std::printf("[%s] token mask (grammar=1): unmasked argmax %d, masked argmax gpu %d host %d, gumbel 100/200/5 = %d/%d/%d, "
+                "refused drawn gpu %d host %d, filtered %d, kernel != host %d\n",
+                pass ? "PASS/CHECK" : "FAIL", unmasked, greedy, host_greedy, c100, c200, c5, gpu_bad, host_bad, cnt, kernel_bad);
+    return pass;
+}
+
 static bool test_mxfp4_tc_grouped_parity() {
     const int T = 32, L = 768, I = 768;
     const float clamp_s = 16.0f;
@@ -2946,6 +3061,7 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
+    ok &= test_token_mask();
 {
     int dev = 0;
     cudaGetDevice(&dev);

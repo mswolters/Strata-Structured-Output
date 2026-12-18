@@ -4992,6 +4992,25 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     return true;
 }
 
+bool NcEngine::set_token_mask(const uint32_t* words, int n_words, std::string& err) {
+    if (words == nullptr || n_words == 0) {
+        token_mask_on_ = false;
+        return true;
+    }
+    const int want = nc_token_mask_words(cfg_.vocab_size);
+    if (n_words != want) {
+        err = "token mask: " + std::to_string(n_words) + " words, the vocabulary needs " + std::to_string(want);
+        return false;
+    }
+    auto& gl = impl_->gpus.back();
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    if (d_token_mask_ == nullptr && !(d_token_mask_ = gl.dev_alloc<uint32_t>((size_t)want, err))) return false;
+    NC_CUDA_CHECK(cudaMemcpyAsync(d_token_mask_, words, (size_t)want * sizeof(uint32_t), cudaMemcpyHostToDevice, gl.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));   // (the host vector may change before the next forward)
+    token_mask_on_ = true;
+    return true;
+}
+
 bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        bool need_full_logits,
                                        std::vector<float>* out_last_logits,
@@ -5211,6 +5230,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
             if (need_full_logits || out_greedy_id != nullptr) {
                 nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, head_q8, gl.d_act_q8, gl.fp8_deq_elems);
+                if (token_mask_on_) nc_apply_token_mask_f32(gl.d_logits, cfg_.vocab_size, d_token_mask_, gl.stream);
             }
 
             if (need_full_logits && out_last_logits) {

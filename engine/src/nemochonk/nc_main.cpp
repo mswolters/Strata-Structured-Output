@@ -226,9 +226,16 @@ int run_info(const std::string& model_dir) {
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+    // Structured output (GEN ... grammar=1, Strata's server sends one `MASK <hex>` line before every token): HIP builds
+    // only, as the main engine.  n_vocab sizes the MASK lines.
+#if defined(STRATA_USE_HIP)
+    const char* token_mask_info = " token_mask=1";
+#else
+    const char* token_mask_info = "";
+#endif
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d%s n_vocab=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
-                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
+                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, token_mask_info, cfg.vocab_size);
     std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
 
@@ -240,6 +247,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         std::mutex mu;
         std::condition_variable cv;
         std::deque<ServeCmd> cmds;
+        // grammar=1: `MASK <hex>` lines never join `cmds`; each is tagged with the seq of the last GEN read before it,
+        // so it belongs to that request (a mask left after its request ended is stale and dropped by the next one)
+        std::deque<ServeCmd> masks;
         bool eof = false;
         std::atomic<uint64_t> gen_seq{0};
         std::atomic<uint64_t> stop_seq{0};
@@ -256,6 +266,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 const uint64_t cur = sq.gen_seq.load(std::memory_order_acquire);
                 sq.stop_seq.store(cur, std::memory_order_release);
                 sq.stop_requested.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(sq.mu);   // (wakes a grammar request waiting for its MASK)
+                sq.cv.notify_all();
+                continue;
+            }
+            if (ln.compare(0, 4, "MASK") == 0 && (ln.size() == 4 || ln[4] == ' ')) {
+                {
+                    std::lock_guard<std::mutex> lk(sq.mu);
+                    sq.masks.push_back({sq.gen_seq.load(std::memory_order_acquire), std::move(ln)});
+                }
+                sq.cv.notify_all();
                 continue;
             }
             if (ln == "QUIT" || ln == "EXIT") {
@@ -286,6 +306,29 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         }
         sq.cv.notify_all();
     });
+
+    // grammar=1: the next `MASK` line of request `seq` (older ones are stale and dropped).  1: `out` holds it; 0: STOP,
+    // QUIT or the end of stdin; -1: none within `timeout_s` (STRATA_GRAMMAR_MASK_TIMEOUT_S, default 60).
+    auto wait_mask = [&sq](uint64_t seq, std::string& out) -> int {
+        static const int timeout_s = [] {
+            const char* e = std::getenv("STRATA_GRAMMAR_MASK_TIMEOUT_S");
+            return e != nullptr && std::atoi(e) > 0 ? std::atoi(e) : 60;
+        }();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+        std::unique_lock<std::mutex> lk(sq.mu);
+        for (;;) {
+            while (!sq.masks.empty() && sq.masks.front().seq < seq) sq.masks.pop_front();
+            if (!sq.masks.empty() && sq.masks.front().seq == seq) {
+                out = std::move(sq.masks.front().line);
+                sq.masks.pop_front();
+                return 1;
+            }
+            if (sq.quit_requested.load(std::memory_order_acquire) || sq.stop_seq.load(std::memory_order_acquire) >= seq ||
+                sq.stop_requested.load(std::memory_order_acquire) || sq.eof) return 0;
+            if (std::chrono::steady_clock::now() >= until) return -1;
+            sq.cv.wait_for(lk, std::chrono::milliseconds(500));
+        }
+    };
 
     for (;;) {
         ServeCmd cmd;
@@ -325,6 +368,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int top_k = 0;
             uint64_t seed = 42;
             bool prefill_only = false;
+            int grammar = 0;   // grammar=1: a MASK line before every token (structured output, Strata's server)
             std::string tok_csv;
             std::string tok;
             while (iss >> tok) {
@@ -350,13 +394,56 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     } else if (k == "prefill") {
                         int iv = 0;
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
+                    } else if (k == "grammar") {
+                        int iv = 0;
+                        if (parse_i32_safe(v, iv)) grammar = iv;
                     }
                     // Ignore unknown key=val gracefully
                 } else {
                     tok_csv = tok;
                 }
             }
+            if (grammar != 0) {   // refused where the per-step mask is not honoured (INFO has no token_mask=1)
+#if defined(STRATA_USE_HIP)
+                const char* why = grammar != 1 ? "is not supported: only grammar=1 (one token a step, no drafts)"
+                                : prefill_only ? "cannot be combined with prefill=1 (no token is made)" : nullptr;
+#else
+                const char* why = "needs a HIP build of strata-nemochonk";
+#endif
+                if (why != nullptr) {
+                    std::printf("ERR grammar=%d %s\n", grammar, why);
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             if (prefill_only) max_new = 0;
+            // the request's mask is cleared however it ends (DONE, STOP, an error)
+            struct TokenMaskClear {
+                NcEngine* e = nullptr;
+                ~TokenMaskClear() {
+                    std::string ignored;
+                    if (e != nullptr) e->set_token_mask(nullptr, 0, ignored);
+                }
+            } token_mask_clear{grammar == 1 ? &eng : nullptr};
+            std::string grammar_err;   // set: the request ends with `ERR grammar: ...` in place of its DONE
+            std::vector<uint32_t> grammar_mask;
+            // grammar=1: this token's allowed set, before the forward that makes its logits.  false: the request ends
+            // (STOP / end of stdin: stopped; a bad or missing mask: grammar_err)
+            auto take_mask = [&]() -> bool {
+                std::string mline;
+                const int got = wait_mask(my_seq, mline);
+                if (got <= 0) {
+                    if (got < 0) grammar_err = "no MASK line in time (STRATA_GRAMMAR_MASK_TIMEOUT_S)";
+                    return false;
+                }
+                std::string merr;
+                if (!nc_parse_token_mask_hex(mline, eng.config().vocab_size, grammar_mask, merr) ||
+                    !eng.set_token_mask(grammar_mask.data(), (int)grammar_mask.size(), merr)) {
+                    grammar_err = merr;
+                    return false;
+                }
+                return true;
+            };
 
             std::vector<int> ids;
             if (!parse_csv_ints_strict(tok_csv, ids)) {
@@ -402,6 +489,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
                 const int chunk = std::min(delta - off, step_chunk);
                 const bool is_last = (off + chunk == delta);
+                if (is_last && max_new > 0 && grammar == 1 && !take_mask()) {
+                    stopped_prefill = true;
+                    break;
+                }
                 const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                 int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
                 if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
@@ -425,6 +516,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             if (!stopped_prefill && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
+            }
+            if (stopped_prefill && !grammar_err.empty()) {
+                std::printf("ERR grammar: %s\n", grammar_err.c_str());
+                std::fflush(stdout);
+                continue;
             }
             if (stopped_prefill) {
                 std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d\n", ids.size(), pp_ms, reused);
@@ -466,7 +562,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                if (grammar == 1 && !take_mask()) {   // one masked token a step: no MTP or lookup drafts
+                    finish = "stopped";
+                    break;
+                }
+                if (grammar != 1 && (pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
                     const bool step_ok = temp <= 0.0f
                         ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -518,6 +618,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
             }
             if (decode_err) continue;
+            if (!grammar_err.empty()) {
+                std::printf("ERR grammar: %s\n", grammar_err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();

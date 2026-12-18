@@ -348,6 +348,10 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
                     const NcBlockQ8_1_G64* x_q8, float* out,
                     int nrows, int ncols, cudaStream_t stream);
 
+// Structured output: logits[v] = -inf for every token v whose bit is clear in `d_mask` (ceil(V / 32) uint32 words,
+// nc_sampling.hpp).  Run on the last row's logits before argmax / sampling.
+void nc_apply_token_mask_f32(float* logits, int V, const uint32_t* d_mask, cudaStream_t stream);
+
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,

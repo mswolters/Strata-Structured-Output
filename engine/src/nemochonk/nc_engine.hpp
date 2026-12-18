@@ -372,6 +372,13 @@ public:
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
 
+    // Structured output (--serve grammar=1): from the next forward on, the last row's logits keep only the tokens whose
+    // bit is set in `words` (nc_token_mask_words(vocab) little-endian uint32 words; nc_sampling.hpp), every refused one
+    // -inf, before any argmax or sampling.  nullptr / 0 words: off (the default).  MTP steps do not honour it: the caller
+    // decodes one token a step while it is set.
+    bool set_token_mask(const uint32_t* words, int n_words, std::string& err);
+    bool token_mask_on() const { return token_mask_on_; }
+
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
@@ -427,6 +434,8 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    bool token_mask_on_ = false;
+    uint32_t* d_token_mask_ = nullptr;   // on the last GPU (where the logits are), allocated on first use
     std::vector<int> active_tokens_;
     int last_resume_ = 0;       // the prefix the previous reuse_prefix() reused (conversation parking)
 };
