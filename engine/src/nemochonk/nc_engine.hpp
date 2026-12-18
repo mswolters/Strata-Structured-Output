@@ -413,6 +413,8 @@ public:
     void sync_kv_stream_stats();
     bool kv_streaming() const { return opts_.kv_resident > 0; }
     int cur_pos() const { return cur_pos_; }
+    // The prompt chunk the engine settled on at load (--chunk 0 = auto resolves here, for example to 8192).
+    int max_chunk() const { return opts_.max_chunk; }
     int max_ctx() const { return opts_.max_ctx; }
 
 private:

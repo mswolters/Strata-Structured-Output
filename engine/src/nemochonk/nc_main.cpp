@@ -234,7 +234,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const char* token_mask_info = "";
 #endif
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d%s n_vocab=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
+                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, token_mask_info, cfg.vocab_size);
     std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
@@ -475,7 +475,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::vector<float> logits;
             int next_id = 0;
             const int delta = (int)ids.size() - reused;
-            const int step_chunk = std::max(1, opts.max_chunk);
+            // the engine's resolved chunk: the caller's opts.max_chunk stays 0 for auto, which read prompts one token a step
+            const int step_chunk = std::max(1, eng.max_chunk());
             bool prefill_err = false;
             bool stopped_prefill = false;
 
