@@ -1225,6 +1225,10 @@ inline int run_openai_http_server(NcEngine& eng,
             "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
             (unsigned long long)req_counter, stream ? "SSE" : "JSON",
             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+        if (eng.kv_streaming()) {
+            eng.sync_kv_stream_stats();
+            nc_print_kv_stream_line(eng.stats(), "[nc-http]");
+        }
         std::fflush(stderr);
         nc_close_sock(cli);
     }

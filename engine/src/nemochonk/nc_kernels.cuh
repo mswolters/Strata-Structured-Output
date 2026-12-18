@@ -216,6 +216,28 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
                         NcKvType kv_type = NcKvType::BF16);
 
+// ---- KV streaming (--kv-resident N) ----
+// A streamed DSA layer keeps its full K/V in pinned, device-mapped host memory (row = position, the same layout as
+// the all-VRAM cache) and a VRAM ring of `ring` rows. `slot_pos[slot]` is the position whose row the ring slot holds
+// (or -1). Writers write the host copy always and the ring for the newest positions; readers take a row from the
+// ring when `slot_pos[pos % ring] == pos` and read the host copy over PCIe otherwise. The host copy is always
+// complete, so a rejected draft, a rollback or a prefix reuse never leaves a stale row to be read.
+struct NcKvStreamView {
+    const void* k_host = nullptr;        // device pointer to the mapped host K rows [max_ctx]
+    const void* v_host = nullptr;        // device pointer to the mapped host V rows [max_ctx]
+    const int32_t* slot_pos = nullptr;   // [ring] position held by each ring slot, -1 if none
+    int ring = 0;                        // resident rows in VRAM
+    unsigned long long* ctr = nullptr;   // optional [2] counters: rows read from VRAM, rows read from host
+};
+
+// Write T rows at pos_start: to the host copy (k_host/v_host, device-mapped) and, for the last min(T, ring) of
+// them, to the VRAM ring (k_ring/v_ring) with their slot_pos tags.
+void nc_kv_cache_append_stream(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                               void* k_ring, void* v_ring, void* k_host, void* v_host,
+                               int32_t* slot_pos, int ring,
+                               int pos_start, int T, int head_dim, cudaStream_t stream,
+                               NcKvType kv_type);
+
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
@@ -234,7 +256,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
-                      NcKvType kv_type = NcKvType::BF16);
+                      NcKvType kv_type = NcKvType::BF16,
+                      const NcKvStreamView* kv_stream = nullptr);  // non-null: k_cache/v_cache are the VRAM ring
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

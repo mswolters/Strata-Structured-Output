@@ -220,6 +220,11 @@ struct DsaCache {
     void* k_cache = nullptr;
     void* v_cache = nullptr;
     __nv_bfloat16* idx_k_cache = nullptr;
+    // --kv-resident: k_cache/v_cache are a VRAM ring of `ring` rows; the full K/V is in mapped pinned RAM.
+    int ring = 0;
+    void* k_host = nullptr;          // device pointers to the mapped host copy [max_ctx rows]
+    void* v_host = nullptr;
+    int32_t* slot_pos = nullptr;     // [ring] position held by each ring slot (-1 = none)
     NcVmmRange k_vmm;
     NcVmmRange v_vmm;
     NcVmmRange idx_vmm;
@@ -263,6 +268,10 @@ struct GpuCtx {
     cudaStream_t copy_stream = nullptr;
     cublasHandle_t cublas = nullptr;
     std::vector<void*> allocs;
+    std::vector<void*> host_allocs;               // --kv-resident: pinned host K/V copies
+    unsigned long long* d_kv_stream_ctr = nullptr; // --kv-resident: [2] rows read from VRAM / from RAM
+    size_t kv_host_bytes = 0;
+    size_t kv_ring_bytes = 0;
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
     __nv_bfloat16* d_fp8_deq = nullptr;
@@ -412,6 +421,10 @@ struct GpuCtx {
         }
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        for (void* p : host_allocs) cudaFreeHost(p);
+        host_allocs.clear();
+        d_kv_stream_ctr = nullptr;
+        kv_host_bytes = kv_ring_bytes = 0;
         elastic_exp_vmm.release();
         elastic_moes.clear();
         elastic_moe_off.clear();
@@ -708,9 +721,46 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err,
+                         int kv_resident = 0) {
         dc.kv_type = opts.kv_type;
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+        if (kv_resident > 0) {
+            // KV streaming: the indexer keys stay whole in VRAM (the indexer scans all of them each step), K and V
+            // live in mapped pinned RAM with a VRAM ring of the newest kv_resident rows.
+            const size_t host_b = (size_t)opts.max_ctx * kv_row_b;
+            void* hk = nullptr;
+            void* hv = nullptr;
+            cudaError_t e = cudaHostAlloc(&hk, host_b, cudaHostAllocMapped | cudaHostAllocPortable);
+            if (e == cudaSuccess) {
+                g.host_allocs.push_back(hk);
+                e = cudaHostAlloc(&hv, host_b, cudaHostAllocMapped | cudaHostAllocPortable);
+                if (e == cudaSuccess) g.host_allocs.push_back(hv);
+            }
+            if (e != cudaSuccess) {
+                err = std::string("--kv-resident: pinned host allocation of ") + std::to_string(host_b >> 20) +
+                      " MiB failed: " + cudaGetErrorString(e);
+                return false;
+            }
+            if (cudaHostGetDevicePointer(&dc.k_host, hk, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer(&dc.v_host, hv, 0) != cudaSuccess) {
+                err = "--kv-resident: cudaHostGetDevicePointer failed on GPU " + std::to_string(g.dev_id);
+                return false;
+            }
+            dc.ring = kv_resident;
+            if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)kv_resident * kv_row_b, err))) return false;
+            if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)kv_resident * kv_row_b, err))) return false;
+            if (!(dc.slot_pos    = g.dev_alloc<int32_t>((size_t)kv_resident, err))) return false;
+            if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
+            NC_CUDA_CHECK(cudaMemset(dc.slot_pos, 0xFF, (size_t)kv_resident * sizeof(int32_t)));
+            if (!g.d_kv_stream_ctr) {
+                if (!(g.d_kv_stream_ctr = g.dev_alloc<unsigned long long>(2, err))) return false;
+                NC_CUDA_CHECK(cudaMemset(g.d_kv_stream_ctr, 0, 2 * sizeof(unsigned long long)));
+            }
+            g.kv_host_bytes += 2 * host_b;
+            g.kv_ring_bytes += 2 * (size_t)kv_resident * kv_row_b + (size_t)kv_resident * sizeof(int32_t);
+            return true;
+        }
         if (!opts.elastic) {
             if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
             if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
@@ -1979,7 +2029,18 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        NcKvStreamView sv;
+        if (c.ring > 0) {
+            nc_kv_cache_append_stream(p_k, p_v, c.k_cache, c.v_cache, c.k_host, c.v_host, c.slot_pos, c.ring,
+                                      pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+            sv.k_host = c.k_host;
+            sv.v_host = c.v_host;
+            sv.slot_pos = c.slot_pos;
+            sv.ring = c.ring;
+            sv.ctr = g.d_kv_stream_ctr;
+        } else {
+            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        }
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
@@ -2010,7 +2071,8 @@ struct NcEngine::Impl {
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
-                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type);
+                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
+                         c.ring > 0 ? &sv : nullptr);
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -2839,6 +2901,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
+    if (opts_.kv_resident < 0) opts_.kv_resident = 0;
+    if (opts_.kv_resident > 0 && opts_.kv_resident >= opts_.max_ctx) {
+        if (!opts.quiet) {
+            std::fprintf(stderr, "[nc] --kv-resident %d >= --ctx %d: the whole context fits the window, KV streaming off\n",
+                         opts_.kv_resident, opts_.max_ctx);
+        }
+        opts_.kv_resident = 0;
+    }
+    if (opts_.kv_resident > 0 && opts.elastic) {
+        err = "--kv-resident and --elastic cannot be combined (both manage the DSA KV memory); pick one";
+        return false;
+    }
     if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
@@ -3075,7 +3149,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
         }
         const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
-        const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
+        const size_t kv_est = (opts_.kv_resident > 0)
+            ? (size_t)cfg_.num_dsa_layers * ((size_t)opts_.kv_resident * 2u * kv_row_b +
+                                             (size_t)opts.max_ctx * (size_t)cfg_.dsa_head_dim * 2u)
+            : (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
                               (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
         const size_t need_b = model_bytes + kv_est;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
@@ -3237,7 +3314,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 if (!impl_->gguf_load_dsa(g, bpref, cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err, opts_.kv_resident)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3300,7 +3377,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err, opts_.kv_resident)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3376,7 +3453,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
                 if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
             }
-            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
+            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err, opts_.kv_resident)) return false;
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
@@ -3703,8 +3780,44 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      total_vram_exp + total_peer_exp, total_moe_exp,
                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
                      total_peer_exp, placement_.expert_ram_gib);
+        if (opts_.kv_resident > 0) {
+            size_t host_b = 0, ring_b = 0;
+            for (const auto& g : impl_->gpus) { host_b += g.kv_host_bytes; ring_b += g.kv_ring_bytes; }
+            const int n_streamed = cfg_.num_dsa_layers + (impl_->mtp.loaded ? 1 : 0);
+            std::fprintf(stderr, "[nc]   KV streaming: %d newest tokens of %d per DSA layer in VRAM (%d layers, K+V window %.1f MiB) | "
+                                 "full K/V in pinned RAM: %.2f GiB | indexer keys in VRAM\n",
+                         opts_.kv_resident, opts_.max_ctx, n_streamed, (double)ring_b / (1024.0 * 1024.0),
+                         (double)host_b / (1024.0 * 1024.0 * 1024.0));
+        }
     }
     return true;
+}
+
+void NcEngine::reset_stats() {
+    stats_.reset();
+    if (!impl_) return;
+    for (auto& g : impl_->gpus) {
+        if (!g.d_kv_stream_ctr) continue;
+        (void)cudaSetDevice(g.dev_id);
+        (void)cudaMemsetAsync(g.d_kv_stream_ctr, 0, 2 * sizeof(unsigned long long), g.stream);
+    }
+}
+
+void NcEngine::sync_kv_stream_stats() {
+    if (!impl_ || opts_.kv_resident <= 0) return;
+    uint64_t vram_rows = 0, host_rows = 0;
+    for (auto& g : impl_->gpus) {
+        if (!g.d_kv_stream_ctr) continue;
+        (void)cudaSetDevice(g.dev_id);
+        unsigned long long h[2] = {0, 0};
+        (void)cudaStreamSynchronize(g.stream);
+        if (cudaMemcpy(h, g.d_kv_stream_ctr, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) continue;
+        vram_rows += h[0];
+        host_rows += h[1];
+    }
+    stats_.kv_stream_vram_rows = vram_rows;
+    stats_.kv_stream_host_rows = host_rows;
+    stats_.kv_stream_host_bytes = host_rows * 2u * (uint64_t)nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
 }
 
 void NcEngine::reset_state() {

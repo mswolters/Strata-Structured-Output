@@ -2075,6 +2075,155 @@ static bool test_dsa_kv_quant_parity() {
     return pass;
 }
 
+// --kv-resident: a streamed DSA cache (full K/V in mapped pinned RAM + a VRAM ring smaller than the selected set)
+// must give the same attention output as the all-VRAM cache, bit for bit (same kernel, same summation order, same
+// bytes), after chunked appends that wrap the ring, a chunk larger than the ring, and a rejected-draft rollback.
+static bool test_dsa_kv_stream_parity() {
+    const int head_dim = 256;
+    const int kv_len = 5000;
+    const int topk = 2048;
+    const int ring = 700;
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    std::vector<uint16_t> h_k((size_t)kv_len * head_dim), h_v((size_t)kv_len * head_dim);
+    for (auto& x : h_k) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16(dist(rng));
+    std::vector<uint16_t> h_junk((size_t)6 * head_dim);
+    for (auto& x : h_junk) x = f32_to_bf16(dist(rng) * 3.0f);
+
+    void *d_k_in = nullptr, *d_v_in = nullptr, *d_junk = nullptr;
+    cudaMalloc(&d_k_in, h_k.size() * 2);
+    cudaMalloc(&d_v_in, h_v.size() * 2);
+    cudaMalloc(&d_junk, h_junk.size() * 2);
+    cudaMemcpy(d_k_in, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_junk, h_junk.data(), h_junk.size() * 2, cudaMemcpyHostToDevice);
+    const __nv_bfloat16* kin = (const __nv_bfloat16*)d_k_in;
+    const __nv_bfloat16* vin = (const __nv_bfloat16*)d_v_in;
+    const __nv_bfloat16* junk = (const __nv_bfloat16*)d_junk;
+
+    unsigned long long* d_ctr = nullptr;
+    cudaMalloc(&d_ctr, 2 * sizeof(unsigned long long));
+
+    bool pass = true;
+    const NcKvType types[3] = {NcKvType::BF16, NcKvType::Q8_0, NcKvType::Q4_0};
+    for (NcKvType kt : types) {
+        const size_t row_b = nc_kv_row_bytes(head_dim, kt);
+        void *d_k_ref = nullptr, *d_v_ref = nullptr, *d_k_ring = nullptr, *d_v_ring = nullptr, *d_slot = nullptr;
+        void *h_k_host = nullptr, *h_v_host = nullptr, *d_k_host = nullptr, *d_v_host = nullptr;
+        cudaMalloc(&d_k_ref, (size_t)kv_len * row_b);
+        cudaMalloc(&d_v_ref, (size_t)kv_len * row_b);
+        cudaMalloc(&d_k_ring, (size_t)ring * row_b);
+        cudaMalloc(&d_v_ring, (size_t)ring * row_b);
+        cudaMalloc(&d_slot, (size_t)ring * sizeof(int32_t));
+        cudaMemset(d_slot, 0xFF, (size_t)ring * sizeof(int32_t));
+        cudaHostAlloc(&h_k_host, (size_t)kv_len * row_b, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostAlloc(&h_v_host, (size_t)kv_len * row_b, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostGetDevicePointer(&d_k_host, h_k_host, 0);
+        cudaHostGetDevicePointer(&d_v_host, h_v_host, 0);
+
+        // Reference: everything in VRAM.
+        nc_kv_cache_append(kin, vin, d_k_ref, d_v_ref, 0, kv_len, head_dim, 0, kt);
+        // Streamed: 3000 (> ring), 1000, a 5-row draft that is rejected (junk), then 1000 real rows over it.
+        auto app = [&](const __nv_bfloat16* k, const __nv_bfloat16* v, int p0, int n) {
+            nc_kv_cache_append_stream(k, v, d_k_ring, d_v_ring, d_k_host, d_v_host, (int32_t*)d_slot, ring,
+                                      p0, n, head_dim, 0, kt);
+        };
+        app(kin, vin, 0, 3000);
+        app(kin + (size_t)3000 * head_dim, vin + (size_t)3000 * head_dim, 3000, 1000);
+        app(junk, junk, 4000, 5);
+        app(kin + (size_t)4000 * head_dim, vin + (size_t)4000 * head_dim, 4000, 999);
+        app(kin + (size_t)4999 * head_dim, vin + (size_t)4999 * head_dim, 4999, 1);
+
+        NcKvStreamView sv;
+        sv.k_host = d_k_host;
+        sv.v_host = d_v_host;
+        sv.slot_pos = (const int32_t*)d_slot;
+        sv.ring = ring;
+        sv.ctr = d_ctr;
+
+        for (int n_heads : {16, 8}) {           // 16: the mqa16 kernel; 8: the generic split kernel
+            for (int T : {1, 4}) {
+                for (int sparse : {1, 0}) {
+                    const int pos_start = kv_len - T;
+                    std::vector<uint16_t> h_q((size_t)T * n_heads * head_dim);
+                    for (auto& x : h_q) x = f32_to_bf16(dist(rng));
+                    std::vector<int32_t> h_sp((size_t)T * topk);
+                    for (int t = 0; t < T; ++t) {
+                        const int lim = pos_start + t + 1;
+                        std::vector<int32_t> pool(lim);
+                        for (int i = 0; i < lim; ++i) pool[i] = i;
+                        std::shuffle(pool.begin(), pool.end(), rng);
+                        for (int i = 0; i < topk; ++i) h_sp[(size_t)t * topk + i] = (i % 97 == 5) ? -1 : pool[i];
+                        h_sp[(size_t)t * topk + 1] = pos_start + t;  // the newest row is always picked
+                    }
+                    void *d_q = nullptr, *d_sp = nullptr, *d_o_ref = nullptr, *d_o_st = nullptr;
+                    void *d_so = nullptr, *d_sml = nullptr;
+                    const size_t qn = h_q.size();
+                    cudaMalloc(&d_q, qn * 2);
+                    cudaMalloc(&d_sp, h_sp.size() * 4);
+                    cudaMalloc(&d_o_ref, qn * 2);
+                    cudaMalloc(&d_o_st, qn * 2);
+                    cudaMalloc(&d_so, (size_t)T * n_heads * 32 * head_dim * sizeof(float));
+                    cudaMalloc(&d_sml, (size_t)T * n_heads * 32 * 2 * sizeof(float));
+                    cudaMemcpy(d_q, h_q.data(), qn * 2, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * 4, cudaMemcpyHostToDevice);
+                    cudaMemset(d_ctr, 0, 2 * sizeof(unsigned long long));
+                    const int32_t* spp = sparse ? (const int32_t*)d_sp : nullptr;
+                    nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_ref, d_v_ref, spp, topk, (__nv_bfloat16*)d_o_ref,
+                                     (float*)d_so, (float*)d_sml, pos_start, T, n_heads, head_dim, 0, nullptr, kt);
+                    nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_ring, d_v_ring, spp, topk, (__nv_bfloat16*)d_o_st,
+                                     (float*)d_so, (float*)d_sml, pos_start, T, n_heads, head_dim, 0, nullptr, kt, &sv);
+                    cudaDeviceSynchronize();
+                    std::vector<uint16_t> o_ref(qn), o_st(qn);
+                    cudaMemcpy(o_ref.data(), d_o_ref, qn * 2, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(o_st.data(), d_o_st, qn * 2, cudaMemcpyDeviceToHost);
+                    unsigned long long ctr[2] = {0, 0};
+                    cudaMemcpy(ctr, d_ctr, sizeof(ctr), cudaMemcpyDeviceToHost);
+                    size_t n_diff = 0;
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (size_t i = 0; i < qn; ++i) {
+                        if (o_ref[i] != o_st[i]) ++n_diff;
+                        const double a = bf16_to_f32(o_ref[i]), b = bf16_to_f32(o_st[i]);
+                        dot += a * b; na += a * a; nb += b * b;
+                    }
+                    const double cosv = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                    // Expected row reads (mqa16 counts once per row and head group; split once per row and head).
+                    uint64_t rows = 0, rows_res = 0;
+                    for (int t = 0; t < T; ++t) {
+                        const int lim = sparse ? topk : (pos_start + t + 1);
+                        for (int i = 0; i < lim; ++i) {
+                            const int p = sparse ? h_sp[(size_t)t * topk + i] : i;
+                            if (p < 0) continue;
+                            rows++;
+                            if (p >= kv_len - ring) rows_res++;
+                        }
+                    }
+                    const uint64_t mult = (n_heads % 16 == 0) ? (uint64_t)(n_heads / 16) : (uint64_t)n_heads;
+                    const bool ctr_ok = (ctr[0] == rows_res * mult) && (ctr[1] == (rows - rows_res) * mult);
+                    const bool ok = (n_diff == 0) && ctr_ok;
+                    if (!ok) {
+                        std::printf("[FAIL] KV stream parity kv=%s heads=%d T=%d sparse=%d: %zu/%zu differ (cos=%.8f), "
+                                    "vram=%llu host=%llu (want %llu / %llu)\n",
+                                    nc_kv_type_name(kt), n_heads, T, sparse, n_diff, qn, cosv,
+                                    ctr[0], ctr[1], (unsigned long long)(rows_res * mult),
+                                    (unsigned long long)((rows - rows_res) * mult));
+                    }
+                    pass &= ok;
+                    cudaFree(d_q); cudaFree(d_sp); cudaFree(d_o_ref); cudaFree(d_o_st); cudaFree(d_so); cudaFree(d_sml);
+                }
+            }
+        }
+        cudaFree(d_k_ref); cudaFree(d_v_ref); cudaFree(d_k_ring); cudaFree(d_v_ring); cudaFree(d_slot);
+        cudaFreeHost(h_k_host); cudaFreeHost(h_v_host);
+    }
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_junk); cudaFree(d_ctr);
+    std::printf("[%s] DSA KV streaming parity (ring %d < top-%d, bf16/q8_0/q4_0, mqa16 + split, T=1/4, sparse + dense): %s\n",
+                pass ? "PASS" : "FAIL", ring, topk, pass ? "bit-exact, hit counters exact" : "mismatch");
+    return pass;
+}
+
 // MTP speculative sampling (nc_sampling.hpp) must emit tokens distributed exactly as plain sampling with the same
 // temperature / top_p / min_p / top_k. CPU only, fixed seeds.
 static double ut_total_variation(const std::vector<double>& p, const std::vector<long>& cnt, long n) {
@@ -2285,6 +2434,7 @@ int main() {
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
+    ok &= test_dsa_kv_stream_parity();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <random>
 #include <string>
@@ -44,6 +45,8 @@ struct NcEngineOpts {
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    int kv_resident = 0;                // --kv-resident N: >0 streams DSA K/V from pinned RAM, N newest tokens per
+                                        // DSA layer stay in VRAM (0 = off: the whole context in VRAM)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -63,12 +66,16 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t kv_stream_vram_rows = 0;   // --kv-resident: K+V rows the attention read from the VRAM window
+    uint64_t kv_stream_host_rows = 0;   // ... and from the copy in RAM (over PCIe)
+    uint64_t kv_stream_host_bytes = 0;  // bytes read from RAM (K and V)
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        kv_stream_vram_rows = kv_stream_host_rows = kv_stream_host_bytes = 0;
     }
 };
 
@@ -297,7 +304,10 @@ public:
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
-    void reset_stats() { stats_.reset(); }
+    void reset_stats();
+    // --kv-resident: copy the GPU's KV streaming counters into stats() (waits for the GPU). No-op when off.
+    void sync_kv_stream_stats();
+    bool kv_streaming() const { return opts_.kv_resident > 0; }
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
 
@@ -320,6 +330,15 @@ private:
     std::vector<int> active_tokens_;
 };
 
+
+// One line, like the main engine's: how many K/V row reads hit the VRAM window (--kv-resident).
+inline void nc_print_kv_stream_line(const NcStats& st, const char* prefix) {
+    const uint64_t n = st.kv_stream_vram_rows + st.kv_stream_host_rows;
+    if (n == 0) return;
+    std::fprintf(stderr, "%s KV streaming: %.2f%% of %llu row reads hit VRAM, %.1f MiB read from RAM\n",
+                 prefix, 100.0 * (double)st.kv_stream_vram_rows / (double)n, (unsigned long long)n,
+                 (double)st.kv_stream_host_bytes / (1024.0 * 1024.0));
+}
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.
 // When `interleave_peer` is true (expert-profile hot-sorted order on 2-GPU Peer-Direct),

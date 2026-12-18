@@ -108,6 +108,49 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 
+### 3. Long context: KV streaming (`--kv-resident N`)
+
+A long `--ctx` normally costs VRAM that would otherwise hold experts. With `--kv-resident N` the K and V of the
+attention (DSA) layers live in pinned RAM, and only the newest `N` tokens of each layer stay in VRAM. When an
+answer needs an older token, the GPU reads it from RAM over PCIe. The indexer keys stay in VRAM, because the
+indexer reads all of them for every token. The MTP layer streams the same way. The default is off: without the
+flag, memory use and results are the same as before.
+
+```sh
+./build-nemochonk/strata-nemochonk --model /path/to/model.gguf --ctx 524288 --kv q8_0 --kv-resident 12288 --port 8081
+```
+
+The load log shows the window and the RAM used, and each request prints how many reads hit VRAM:
+
+```
+[nc]   KV streaming: 12288 newest tokens of 524288 per DSA layer in VRAM (8 layers, K+V window 51.4 MiB) | full K/V in pinned RAM: 2.12 GiB | indexer keys in VRAM
+[nc] KV streaming: 6.89% of 1048576 row reads hit VRAM, 953.4 MiB read from RAM
+```
+
+`--kv-resident` cannot be combined with `--elastic`.
+
+Measured on an RX 9070 XT 16 GB (HIP, gfx1201), 62 GB RAM, `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`,
+`--vram-reserve-gb 3`:
+
+| Setting | VRAM experts, default | VRAM experts, `--kv-resident 12288` | Pinned RAM |
+| --- | --- | --- | --- |
+| `--ctx 524288 --kv q8_0` | 10.4% | 14.8% | 2.12 GiB |
+| `--ctx 131072 --kv bf16 --chunk 1024` | 13.9% | 16.0% | 1.00 GiB |
+
+Speed with a window far smaller than the selection (`--ctx 16384 --chunk 1024 --bench --pp 8192 --tg 64`,
+`--kv-resident 1024`, so about 93% of K/V reads come from RAM):
+
+| KV | Prefill 8K (tok/s) | Decode (tok/s) |
+| --- | --- | --- |
+| bf16, no streaming (two runs) | 215.7 / 334.4 | 42.4 / 44.5 |
+| bf16, `--kv-resident 1024` | 330.4 | 44.6 |
+| q8_0, `--kv-resident 1024` | 347.6 | 44.6 |
+
+The first run without streaming was slower while the model files were still being read from disk. With MTP
+(`--ctx 8192`, a 2,861-token prompt, `--kv-resident 256`, 90% of reads from RAM), MTP acceptance and decode
+speed matched the run without streaming (55.4% and 40.8 tok/s against 54.7% and 41.5 tok/s).
+Prompts longer than 8K have not been timed with streaming yet.
+
 ---
 
 ## Verification & Quality Gates

@@ -123,6 +123,8 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --kv-resident N        Stream DSA K/V from pinned RAM; keep the N newest tokens per DSA layer in VRAM\n"
+        "                         (default: 0 = off, the whole --ctx in VRAM). Not with --elastic.\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -569,6 +571,7 @@ int main(int argc, char** argv) {
             const std::string v = nx();
             opts.elastic = (v == "1" || v == "on" || v == "true");
         }
+        else if (a == "--kv-resident") opts.kv_resident = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv") {
             std::string v = nx();
@@ -729,6 +732,7 @@ int main(int argc, char** argv) {
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
                 double tg_tps = (double)generated / tg_s;
 
+                eng.sync_kv_stream_stats();
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
@@ -754,6 +758,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
+    strata::nemochonk::nc_print_kv_stream_line(st, "[nc]");
                 std::fflush(stdout);
             }
         }
@@ -890,6 +895,7 @@ int main(int argc, char** argv) {
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
 
+    eng.sync_kv_stream_stats();
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0
         ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
@@ -915,5 +921,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
+    strata::nemochonk::nc_print_kv_stream_line(st, "[nc]");
     return 0;
 }
