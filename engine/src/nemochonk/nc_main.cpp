@@ -173,6 +173,7 @@ void print_usage() {
         "  --conversation-cache-slots N  Most parked conversations (default: 4; 0 = off)\n"
         "  --conversation-cache-min-free-mib N  RAM floor: a park is skipped when less than the snapshot plus\n"
         "                         N MiB is available (default: 2560)\n"
+        "  --conversation-cache-min-tokens N  A conversation shorter than N tokens is not parked (default: 0 = park all)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -668,6 +669,7 @@ int main(int argc, char** argv) {
     int64_t conv_cache_mib = -1;          // -1: not given, a server sizes it from the free RAM; 0: off
     int conv_cache_slots = 4;
     int64_t conv_cache_min_free_mib = 2560;
+    int64_t conv_cache_min_tokens = 0;    // 0: park every conversation
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -745,17 +747,18 @@ int main(int argc, char** argv) {
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
-                 a == "--conversation-cache-min-free-mib") {
+                 a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens") {
             const std::string value = nx();
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
-            const int64_t limit = (a == "--conversation-cache-slots") ? INT32_MAX : INT64_MAX / (1024 * 1024);
+            const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens") ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
                 std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
                 return 2;
             }
             if (a == "--conversation-cache-mib") conv_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") conv_cache_min_free_mib = number;
+            else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens = number;
             else conv_cache_slots = (int)number;
         }
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
@@ -810,7 +813,7 @@ int main(int argc, char** argv) {
                 conv_cache_mib = 0;
             }
         }
-        eng.set_conversation_cache(conv_cache_mib, conv_cache_slots, conv_cache_min_free_mib);
+        eng.set_conversation_cache(conv_cache_mib, conv_cache_slots, conv_cache_min_free_mib, conv_cache_min_tokens);
     }
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {

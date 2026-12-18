@@ -1121,6 +1121,7 @@ struct NcEngine::Impl {
     bool   cc_on = false;
     size_t cc_budget = 0;
     size_t cc_slots = 0;
+    int64_t cc_min_tokens = 0;   // --conversation-cache-min-tokens: shorter conversations are not parked
     uint64_t cc_floor = 0;
     size_t cc_used = 0;
     size_t cc_evictions = 0;          // parked conversations evicted since the cache was set (the log's evictions=)
@@ -4577,13 +4578,14 @@ bool NcEngine::save_prefix_checkpoint() {
     return true;
 }
 
-void NcEngine::set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib) {
+void NcEngine::set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib, int64_t min_tokens) {
     auto& I = *impl_;
     I.parked.clear();
     I.cc_used = 0;
     I.cc_evictions = 0;
     I.cc_on = false;
     I.cc_floor = (uint64_t)std::max<int64_t>(0, min_free_mib) << 20;
+    I.cc_min_tokens = std::max<int64_t>(0, min_tokens);
     if (mib <= 0) return;
     if (slots <= 0) {
         std::fprintf(stderr, "[nc] conversation cache: off (--conversation-cache-slots 0)\n");
@@ -4604,6 +4606,8 @@ void NcEngine::set_conversation_cache(int64_t mib, int slots, int64_t min_free_m
                  (long long)mib, slots, per_tok,
                  (double)(Impl::gdp_state_bytes(cfg_) * (size_t)cfg_.num_gdp_layers) / (1024.0 * 1024.0),
                  (long long)min_free_mib);
+    if (I.cc_min_tokens > 0)
+        std::fprintf(stderr, "[nc] conversation cache: parks conversations of at least %lld tokens\n", (long long)I.cc_min_tokens);
 }
 
 bool NcEngine::conversation_cache_on() const { return impl_ && impl_->cc_on; }
@@ -4639,6 +4643,11 @@ bool NcEngine::park_live(std::string& err) {
         return true;
     };
     if (n <= 0) return true;
+    if (I.cc_min_tokens > 0 && (int64_t)n < I.cc_min_tokens) {
+        std::fprintf(stderr, "[nc] conversation cache: skip parking (%d tokens, below the %lld minimum; parked=%zu)\n", n,
+                     (long long)I.cc_min_tokens, I.parked.size());
+        return true;
+    }
     if ((int)active_tokens_.size() != n || (int)I.prefix_kv.kv_tokens.size() < n) return skip("its K/V does not match its tokens");
     for (int i = 0; i < n; ++i) {
         const int t = active_tokens_[(size_t)i];

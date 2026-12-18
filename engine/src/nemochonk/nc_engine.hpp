@@ -355,7 +355,7 @@ public:
     // snapshot plus `min_free_mib` MiB of RAM is available. mib or slots 0 = off (the default). Prints one line.
     // With the cache on, reuse_prefix() restores the parked conversation that shares the longest prefix with the
     // prompt (when it shares more than the live one) and parks the live conversation before overwriting it.
-    void set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib);
+    void set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib, int64_t min_tokens = 0);
     bool conversation_cache_on() const;
     int64_t conversation_cache_mib() const;     // the budget in MiB, 0 when off (INFO conversation_cache_mib=)
     int conversation_cache_slots() const;       // 0 when off (INFO conversation_cache_slots=)

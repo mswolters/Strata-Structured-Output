@@ -284,6 +284,7 @@ and a request that continues a parked conversation gets it back and reads only i
 | --- | --- |
 | `--conversation-cache-mib N`, `--conversation-cache-slots N` | RAM for parked conversations and how many (default 4). Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. With more conversations than slots, the one unused longest leaves. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. A park is skipped when less than the snapshot plus the floor is available. |
+| `--conversation-cache-min-tokens N` | A conversation shorter than N tokens is not parked (log: `skip parking ... below the N minimum`). Default 0: park all. |
 
 What a parked conversation keeps: the K/V rows of the 8 attention layers (and the MTP layer), the recurrent state of
 the 32 GDP layers at its end and at its saved turn points, and its tokens. On the Nano-95B that is 6.2 KiB of K/V per
