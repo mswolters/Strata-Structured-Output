@@ -14828,6 +14828,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GRAMMAR_MASK_TIMEOUT_S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 291,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "60",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2156e1dc00",
+   "first_date": "2026-11-27",
+   "since": null,
+   "last_commit": "f29c1eaf7c",
+   "last_date": "2026-11-27",
+   "status": "default",
+   "owner": "program",
+   "note": "How long a grammar request's engine waits for the server's MASK line (grammar=1) or KEEP line (grammar=2), in seconds (60): past it the request ends with ERR grammar: no MASK line within N s / no KEEP line within N s. [engine/src/program/generate.cpp:291]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GRAPH_PRIO",
    "backends": [
     "cuda"

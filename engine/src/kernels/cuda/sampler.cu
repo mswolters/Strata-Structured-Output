@@ -100,6 +100,14 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+// The grammar mask (SamplerParams::token_mask): -inf for a token whose bit is clear, the value unchanged otherwise
+// (and always when no mask is set).  Applied to the final, biased and penalised value, so a penalty cannot turn the
+// -inf into NaN (repeat 0 x -inf) and the -inf is never picked (`s > bv` from -inf fails in every selection).
+__device__ __forceinline__ float apply_token_mask(float s, int v, const SamplerParams& p) {
+    if (p.token_mask != nullptr && ((p.token_mask[v >> 5] >> (v & 31)) & 1u) == 0u) return __int_as_float(0xff800000);
+    return s;
+}
+
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
 /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
@@ -161,7 +169,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+        const float s = apply_token_mask(apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p), v, p);
         if (s > bv) { bv = s; best = v; }
     }
     for (int off = 16; off > 0; off >>= 1) {
@@ -358,7 +366,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             bool taken = false;
             for (int j = 0; j < i; ++j) if (sel_ids[j] == v) { taken = true; break; }
             if (taken) continue;
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_token_mask(apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p), v, p);
             if (s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -604,7 +612,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_token_mask(apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p), v, p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -741,6 +749,13 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
             const int v = lo + 32 * j + lane, b = v - blo;
             if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+        }
+    }
+    if (p.token_mask != nullptr) {   // the grammar mask, after the penalties (apply_token_mask)
+#pragma unroll
+        for (int j = 0; j < kSplitPerLane; ++j) {
+            const int v = lo + 32 * j + lane;
+            if (v < n_vocab) s[j] = apply_token_mask(s[j], v, p);
         }
     }
 
@@ -1420,7 +1435,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }();
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        // (the cluster kernel reads neither the bias nor the grammar mask: either one takes the one-block kernel)
+        if (!(multi && shmem == 0 && !p.logit_bias && !p.token_mask && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {

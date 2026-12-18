@@ -411,6 +411,60 @@ struct R9700TeacherDumper {
     }
     ~R9700TeacherDumper() { end_request(); }
 };
+// grammar=1 (#3758): the hex of a `MASK <hex>` line -> `words` uint32 words.  The hex is the mask's bytes in memory
+// order (words little-endian), 8 digits a word, either case; leading and trailing spaces are allowed, nothing else.
+static bool parse_token_mask_hex(const std::string& line, int words, std::vector<uint32_t>& out, std::string& err) {
+    size_t a = line.size() >= 4 ? 4 : line.size(), b = line.size();   // (after "MASK")
+    while (a < b && line[a] == ' ') ++a;
+    while (b > a && line[b - 1] == ' ') --b;
+    if (b - a != (size_t) words * 8) {
+        err = "MASK: expected " + std::to_string((long long) words * 8) + " hex digits (" + std::to_string(words) +
+              " little-endian uint32 words), got " + std::to_string((long long) (b - a));
+        return false;
+    }
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.assign((size_t) words, 0u);
+    for (int w = 0; w < words; ++w) {
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {   // byte k of word w: bits 8k .. 8k + 7
+            const char* c = line.data() + a + (size_t) w * 8 + (size_t) k * 2;
+            const int hi = nib(c[0]), lo = nib(c[1]);
+            if (hi < 0 || lo < 0) { err = "MASK: a character that is not a hex digit"; return false; }
+            v |= (uint32_t) (hi * 16 + lo) << (8 * k);
+        }
+        out[(size_t) w] = v;
+    }
+    return true;
+}
+
+// grammar=1 / 2: how long the engine waits for the server's MASK or KEEP line (STRATA_GRAMMAR_MASK_TIMEOUT_S, 60 s)
+static int grammar_wait_s() {
+    static const int s = [] {
+        const char* e = std::getenv("STRATA_GRAMMAR_MASK_TIMEOUT_S");
+        return e != nullptr && std::atoi(e) > 0 ? std::atoi(e) : 60;
+    }();
+    return s;
+}
+
+// grammar=2: a `KEEP <n>` or `KEEP <k> <hex>` line -> n (or k) and whether a mask follows (`hex_at`: where its digits
+// start).  False: not that form.
+static bool parse_keep_line(const std::string& line, int& n, size_t& hex_at) {
+    size_t i = 4;   // (after "KEEP")
+    while (i < line.size() && line[i] == ' ') ++i;
+    const size_t d0 = i;
+    long long v = 0;
+    while (i < line.size() && line[i] >= '0' && line[i] <= '9' && i - d0 < 6) v = v * 10 + (line[i++] - '0');
+    if (i == d0 || (i < line.size() && line[i] != ' ')) return false;
+    n = (int) v;
+    while (i < line.size() && line[i] == ' ') ++i;
+    hex_at = i < line.size() ? i : std::string::npos;
+    return true;
+}
 
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
 // logits for the window row it came from (before sampling, penalties and temperature).
@@ -19224,6 +19278,13 @@ int main(int argc, char** argv) {
             std::condition_variable cv;
             std::deque<std::string> lines;
             bool eof = false;
+            // grammar=1 (#3758): `MASK <hex>` lines never join `lines`; each is tagged with the number of other lines
+            // pushed before it, so it belongs to the request line with that count (a mask sent after a request
+            // ended is stale and dropped by the next grammar request)
+            std::deque<std::pair<uint64_t, std::string>> masks;
+            // grammar=2: the server's `KEEP ...` answers to a WIN line, tagged and kept apart the same way
+            std::deque<std::pair<uint64_t, std::string>> keeps;
+            uint64_t pushed = 0;
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
@@ -19268,8 +19329,24 @@ int main(int argc, char** argv) {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+                if (l == "STOP") {
+                    st->stop_req.store(true);
+                    g_prompt_stop_req.store(true);
+                    std::lock_guard<std::mutex> lk(st->mu);   // (wakes a grammar request waiting for its MASK)
+                    st->cv.notify_all();
+                    continue;
+                }
                 std::lock_guard<std::mutex> lk(st->mu);
+                if (l.compare(0, 4, "MASK") == 0 && (l.size() == 4 || l[4] == ' ')) {
+                    st->masks.emplace_back(st->pushed, std::move(l));
+                    st->cv.notify_all();
+                    continue;
+                }
+                if (l.compare(0, 4, "KEEP") == 0 && (l.size() == 4 || l[4] == ' ')) {   // grammar=2
+                    st->keeps.emplace_back(st->pushed, std::move(l));
+                    st->cv.notify_all();
+                    continue;
+                }
                 // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
                 // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
                 // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
@@ -19279,19 +19356,43 @@ int main(int argc, char** argv) {
                     g_prompt_stop_req.store(false);
                 }
                 st->lines.push_back(std::move(l));
+                ++st->pushed;
                 st->cv.notify_one();
             }
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
             st->cv.notify_one();
         }).detach();
+        uint64_t in_popped = 0;   // the lines next_line / try_next_line took (a MASK line's tag: wait_mask)
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
+            ++in_popped;
             return true;
+        };
+        // grammar=1 (#3758): the next `MASK` line of the request line read last (tagged in_popped; older ones are
+        // stale and dropped).  1: `out` holds it; 0: STOP or the end of stdin; -1: none within `timeout_s` (watchdog
+        // beats meanwhile: the wait is the server's, not a stuck GPU)
+        // (grammar=2: `keep` picks the KEEP answers instead, under the same rules)
+        auto wait_mask = [&](std::string& out, int timeout_s, bool keep = false) -> int {
+            const Clock::time_point until = Clock::now() + std::chrono::seconds(timeout_s);
+            std::unique_lock<std::mutex> lk(in_mu);
+            auto& q = keep ? in_shared->keeps : in_shared->masks;
+            for (;;) {
+                while (!q.empty() && q.front().first < in_popped) q.pop_front();
+                if (!q.empty() && q.front().first == in_popped) {
+                    out = std::move(q.front().second);
+                    q.pop_front();
+                    return 1;
+                }
+                if (stop_req.load() || in_eof) return 0;
+                if (Clock::now() >= until) return -1;
+                in_cv.wait_for(lk, std::chrono::milliseconds(500));
+                strata::core::progress_beat();
+            }
         };
         sp.should_stop = [&] { return stop_req.load(); };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -19456,8 +19557,15 @@ int main(int argc, char** argv) {
                 loop_info_s = lbuf;
             }
 #endif
+            // grammar=1 (#3758): per-step MASK lines, honoured by the HIP build's solo decode only (refused with --batch)
+#if defined(STRATA_USE_HIP)
+            // (token_mask_drafts=1: grammar=2 too - drafts under a grammar, the rows checked by the server: WIN / KEEP)
+            const char* token_mask_info = o.batch > 0 ? "" : " token_mask=1 token_mask_drafts=1";
+#else
+            const char* token_mask_info = "";
+#endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
-            std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
+            std::printf("INFO logit_bias=1%s n_vocab=%lld context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
@@ -19468,7 +19576,7 @@ int main(int argc, char** argv) {
 #else
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
 #endif
-                        (long long) o.max_context, o.kv.c_str(),
+                        token_mask_info, (long long) n_vocab, (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                         (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
@@ -20393,6 +20501,7 @@ int main(int argc, char** argv) {
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
+            ++in_popped;   // (the batch paths' BSTOP / BYIELD erasures do not count: grammar=1 is refused with --batch)
             return true;
         };
         auto try_next_line_wait = [&](std::string& out, int wait_ms) -> bool {
@@ -24104,6 +24213,17 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
+            // grammar=1 (#3758, HIP solo decode only; INFO says token_mask=1): before every window that makes a token
+            // the engine waits for a `MASK <hex>` line (parse_token_mask_hex) with the allowed tokens of that token,
+            // and decodes one token a window (no drafts).  Absent = as before.
+            bool req_grammar = false;
+            // grammar=2 (INFO token_mask_drafts=1): drafts stay on.  Every row is drawn without a mask; before the window
+            // the engine still reads the MASK of its row 0 and draws row 0 again (masked, grammar_resample_counter) if the
+            // mask refuses it; after the window, when more than one row would be kept, it prints
+            // `WIN <n> <t0> .. <t(n-1)>` (the tokens it would emit) and waits for `KEEP <n>` (all valid) or
+            // `KEEP <k> <hex>` (row k is the first the grammar refuses: rows < k kept, row k drawn again with that mask,
+            // the rows after it dropped as a rejected draft is).  grammar=1 = one token a window, as before.
+            bool req_gdraft = false;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -24163,6 +24283,11 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "grammar") {
+                        const int gv = std::atoi(tok.c_str() + eq + 1);
+                        req_grammar = gv != 0;
+                        req_gdraft = gv == 2;
+                    }
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -24278,6 +24403,37 @@ int main(int argc, char** argv) {
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
+            }
+            if (req_grammar) {   // #3758: refused where the per-step mask is not honoured (INFO has no token_mask=1)
+#if defined(STRATA_USE_HIP)
+                const char* why = o.batch > 0 ? "is not supported with --batch / --parallel slots"
+                                : req_prefill_only ? "cannot be combined with prefill=1 (no token is made)" : nullptr;
+#else
+                const char* why = "needs a HIP build of the engine";
+#endif
+                if (why != nullptr) {
+                    std::printf("ERR grammar=1 %s\n", why);
+                    continue;
+                }
+            }
+            // the request's grammar mask is cleared however it ends (DONE, STOP, an error): host flags only
+            struct GrammarMaskClear {
+                strata::core::Verifier* a = nullptr;
+                strata::core::Verifier* b = nullptr;
+                ~GrammarMaskClear() {
+                    std::string e;
+                    if (a != nullptr) { a->set_token_mask(nullptr, 0, e); a->set_head_sampling_forced(false); }
+                    if (b != nullptr) { b->set_token_mask(nullptr, 0, e); b->set_head_sampling_forced(false); }
+                }
+            } grammar_mask_clear{req_grammar ? &ver : nullptr, req_grammar && pipe ? &ver_b : nullptr};
+            std::string grammar_err;   // set: the request ends with `ERR grammar: ...` in place of its DONE
+            std::vector<uint32_t> grammar_mask, grammar_fix_mask;
+            // grammar=2's counts (DONE grammar_wins= / grammar_fixed= / grammar_fixed0=): the WIN exchanges, the windows
+            // the server cut (a row drawn again with its mask), the row-0 draws the window's own MASK refused
+            int64_t g_wins = 0, g_fixed = 0, g_fixed0 = 0;
+            if (req_gdraft) {
+                ver.set_head_sampling_forced(true);
+                if (pipe) ver_b.set_head_sampling_forced(true);
             }
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
@@ -27442,7 +27598,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !req_grammar && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
                                       req_spec_min_p);
@@ -27871,7 +28027,7 @@ int main(int argc, char** argv) {
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe || req_grammar) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
@@ -28340,7 +28496,8 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling" : nullptr;
+                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : req_grammar ? "a grammar (grammar=1: one token a window)" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -29981,7 +30138,8 @@ int main(int argc, char** argv) {
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (req_grammar && !req_gdraft) { T = 1; from_sfx = false; }   // #3758 grammar=1: one mask a window - no MTP, lookup or DFlash2 rows
+                if (o.lookup_chain > 0 && (!req_grammar || req_gdraft) && !first_window && !from_sfx && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -30031,7 +30189,7 @@ int main(int argc, char** argv) {
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (srv_ubtree_req && srv_have_tree && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
-                    chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
+                    chain_n == 0 && !win_forced && !req_grammar && srv_tree16.tok[0] == x) {   // (#3758: no tree under a grammar: grammar=1 is one token a window, grammar=2 checks a linear window)
                     const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
                     const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
                     const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
@@ -30216,6 +30374,26 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
+                if (req_grammar) {   // #3758: this token's allowed set, before anything of the window runs
+                    const int mask_timeout_s = grammar_wait_s();
+                    std::string mline;
+                    const int got = wait_mask(mline, mask_timeout_s);
+                    if (got <= 0) {   // STOP or the end of stdin: a cancel, as a STOP between windows
+                        if (got < 0) grammar_err = "no MASK line within " + std::to_string(mask_timeout_s) + " s";
+                        finish = "cancel";
+                        break;
+                    }
+                    const int words = strata::kernels::token_mask_words((int) ver.vocab());   // ceil(n_vocab / 32)
+                    std::string merr;
+                    // (grammar=2: the mask stays on the host - row 0 is drawn unmasked and checked against it below)
+                    if (!parse_token_mask_hex(mline, words, grammar_mask, merr) ||
+                        (!req_gdraft && !ver.set_token_mask(grammar_mask.data(), words, merr)) ||
+                        (!req_gdraft && pipe && !ver_b.set_token_mask(grammar_mask.data(), words, merr))) {
+                        grammar_err = merr;
+                        finish = "cancel";
+                        break;
+                    }
+                }
                 if (srv_round_tree) {
                     for (int i = 0; i < T; ++i) window[(size_t) i] = srv_tree16.tok[i];
                 } else {
@@ -30519,6 +30697,65 @@ int main(int argc, char** argv) {
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
+                if (req_gdraft && !merged) {   // grammar=2 (#3758, see req_gdraft): the rows the grammar takes
+                    const int words = strata::kernels::token_mask_words((int) ver.vocab());
+                    auto accept_from = [&](int b) {   // the accept rule (and the stop bound) again after a row was redrawn
+                        while (b < T - 1 && window[(size_t) b + 1] == outv[(size_t) b]) ++b;
+                        if (stop_bound || hold_on)
+                            b = strata::core::serve_stop_bound(b + 1,
+                                            strata::core::serve_hold_remaining(b + 1, produced_n, max_new,
+                                                                               hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
+                                            outv.data(), [&](int32_t y) {
+                                return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                            }) - 1;
+                        return b;
+                    };
+                    std::string gerr;
+                    // row 0 against the MASK read before the window: drawn again (masked) when it refuses the token
+                    if (!strata::kernels::token_mask_allows(grammar_mask.data(), words, outv[0])) {
+                        int32_t r = 0;
+                        if (!ver.resample_row(0, grammar_mask.data(), words, r, gerr)) {
+                            grammar_err = gerr;
+                            a = 0;
+                        } else {
+                            outv[0] = r;
+                            ++g_fixed0;
+                            a = accept_from(0);
+                        }
+                    }
+                    if (grammar_err.empty() && a >= 1) {   // the server checks rows 1..a (one row: nothing to ask)
+                        ++g_wins;
+                        std::string wl = "WIN " + std::to_string(a + 1);
+                        for (int i = 0; i <= a; ++i) wl += " " + std::to_string((int) outv[(size_t) i]);
+                        std::printf("%s\n", wl.c_str());
+                        std::fflush(stdout);
+                        std::string kl;
+                        const int got = wait_mask(kl, grammar_wait_s(), true);
+                        int kn = -1;
+                        size_t hex_at = std::string::npos;
+                        if (got <= 0) {   // STOP or the end of stdin: row 0 (valid) alone is committed, then the cancel
+                            if (got < 0) grammar_err = "no KEEP line within " + std::to_string(grammar_wait_s()) + " s";
+                            a = 0;
+                        } else if (!parse_keep_line(kl, kn, hex_at) || kn < 0 || kn > a + 1 ||
+                                   (hex_at == std::string::npos) != (kn == a + 1)) {
+                            grammar_err = "KEEP: expected `KEEP " + std::to_string(a + 1) + "` or `KEEP <k> <mask hex>` with k < " +
+                                          std::to_string(a + 1) + ", got `" + kl.substr(0, 40) + "`";
+                            a = 0;
+                        } else if (hex_at != std::string::npos) {   // row kn refused: drawn again with the server's mask
+                            int32_t r = 0;
+                            const std::string hex = "MASK " + kl.substr(hex_at);
+                            if (!parse_token_mask_hex(hex, words, grammar_fix_mask, gerr) ||
+                                !ver.resample_row(kn, grammar_fix_mask.data(), words, r, gerr)) {
+                                grammar_err = gerr;
+                                a = 0;
+                            } else {
+                                outv[(size_t) kn] = r;
+                                a = kn;   // rows after kn are dropped (even when r happens to be the draft after it)
+                                ++g_fixed;
+                            }
+                        }
+                    }
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -30756,7 +30993,8 @@ int main(int argc, char** argv) {
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
-                if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
+                if (req_grammar && !req_gdraft) {}   // #3758 grammar=1: forced single-token windows teach the draft policy nothing
+                else if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 else if (timed_round && !eos && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,
@@ -30764,6 +31002,7 @@ int main(int argc, char** argv) {
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (!grammar_err.empty()) { finish = "cancel"; break; }   // grammar=2: its error ends the request (committed first)
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -31186,15 +31425,24 @@ int main(int argc, char** argv) {
                     if (req_logprobs >= 0) print_lp_line(pending_logits, pending_token, req_logprobs, req_allowed);
                 }
                 if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-                std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                            "experts_streamed=%lld\n",
-                            (long long) produced_n,
-                            (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
-                            (long long) resume, (long long) req_hits, (long long) req_look,
-                            (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
-                            (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                            (long long) req_offload, chain_txt, (long long) req_chunk,
-                            (long long) (sp.chain_experts_streamed() - streamed0));
+                if (!grammar_err.empty()) {   // #3758: a bad MASK line (or none in time): the request's end is this error
+                    std::fprintf(stderr, "strata serve: grammar request ended: %s\n", grammar_err.c_str());
+                    std::printf("ERR grammar: %s\n", grammar_err.c_str());
+                } else {
+                    char gdraft_txt[96] = "";   // grammar=2's counts (key=value: an older server skips them)
+                    if (req_gdraft)
+                        std::snprintf(gdraft_txt, sizeof(gdraft_txt), " grammar_wins=%lld grammar_fixed=%lld grammar_fixed0=%lld",
+                                      (long long) g_wins, (long long) g_fixed, (long long) g_fixed0);
+                    std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
+                                "experts_streamed=%lld%s\n",
+                                (long long) produced_n,
+                                (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
+                                (long long) resume, (long long) req_hits, (long long) req_look,
+                                (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
+                                (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
+                                (long long) req_offload, chain_txt, (long long) req_chunk,
+                                (long long) (sp.chain_experts_streamed() - streamed0), gdraft_txt);
+                }
                 std::fflush(stdout);
             };
             if (!clone_admission) publish_done();

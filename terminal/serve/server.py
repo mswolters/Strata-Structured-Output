@@ -394,8 +394,9 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import grammar as grammar_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import StructuredOutputError, prepare_format, schema_in_prompt, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -1464,7 +1465,7 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            if eq and key in ("chunk", "experts_streamed", "grammar_wins", "grammar_fixed", "grammar_fixed0"):
                 try:
                     self.last[key] = int(value)
                 except ValueError:
@@ -1699,7 +1700,8 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return (keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+                + grammar_api.request_key(sampling))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -2315,6 +2317,8 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if grammar_api.session_of(sampling) is not None:   # the HTTP layer keeps these on prompt-and-validate
+            raise ValueError("response_format grammar: batch slots carry no token masks")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
@@ -2949,7 +2953,23 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        # response_format grammar (serve/grammar.py): a MASK line before every token - the first right after the
+        # request, the next after each T line (below).  Batch slots, and an engine that says no token_mask=1, keep
+        # prompt-and-validate (generate_batched refuses a grammar; grammar_api.available says what the engine does).
+        gram = None if prefill_only else grammar_api.session_of(sampling)
+        first_mask = "" if gram is None else grammar_api.mask_line(gram.first_mask()) + "\n"
+        made = 0                                         # tokens of this pass (no mask after the last of max_new)
+        # grammar=2: the engine keeps its drafts and asks about each window (WIN -> KEEP), one MASK a window
+        drafts = None if gram is None or not gram.drafts else grammar_api.DraftPass(gram, int(max_new))
+
+        def grammar_send(text: str):                     # (the solo path's own stdin lines, as the MASK lines are)
+            try:
+                with self.wlock:
+                    self.proc.stdin.write(text + "\n")
+                    self.proc.stdin.flush()
+            except (OSError, AttributeError):
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        line = f"{head} {','.join(str(int(t)) for t in ids)}\n{first_mask}"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -3010,6 +3030,25 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     t = int(line[2:])
+                    made += 1
+                    if drafts is not None:                # grammar=2: a MASK only where a window's last token is new
+                        nxt = drafts.on_token(t, made)
+                        if nxt is not None:
+                            try:
+                                grammar_send(nxt)
+                            except EngineDied:
+                                done = True
+                                raise
+                    elif gram is not None:                # the engine waits for the next step's mask: sent first
+                        nxt = gram.advance(t)
+                        if nxt is not None and not (0 < int(max_new) <= made):
+                            try:
+                                self.proc.stdin.write(grammar_api.mask_line(nxt) + "\n")
+                                self.proc.stdin.flush()
+                            except OSError:
+                                done = True
+                                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") \
+                                    from None
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
                         # here now; an engine without logprobs leaves the next line a normal one
@@ -3021,6 +3060,19 @@ class StrataEngine:
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
                     yield t
+                elif line.startswith("WIN "):             # grammar=2: the engine waits for this window's KEEP
+                    allow = silence
+                    toks = grammar_api.parse_win(line)
+                    if drafts is None or toks is None:    # (the finally's STOP lets an engine that waits go on)
+                        raise ValueError(f"response_format grammar: unexpected engine line {line[:60]!r}")
+                    try:
+                        grammar_send(drafts.on_win(toks, made))   # answered at once, the next MASK after it
+                        nxt = drafts.after_win()
+                        if nxt is not None:
+                            grammar_send(nxt)
+                    except EngineDied:
+                        done = True
+                        raise
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -5983,11 +6035,15 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
+        grammar_available = grammar_api.available(self)
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
-            "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+            # #3758: "grammar" when the engine masks its sampler (a request with tools, or a schema llguidance cannot
+            # compile, is still prompted and validated); the answer is validated either way, so streams stay buffered
+            "structured_output": {"formats": ["json_object", "json_schema"],
+                                  "method": "grammar" if grammar_available else "prompt_and_validate",
+                                  "constrained_decoding": grammar_available, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -7007,6 +7063,7 @@ class Service:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
+                                    grammar_api.observe(sampling, t)   # the grammar starts after this </think>
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
@@ -7115,6 +7172,7 @@ class Service:
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
                         for t in extra:
+                            grammar_api.observe(sampling, t)           # the wrap-up's </think> starts the grammar
                             n += 1
                             raw_ids.append(t)
                             thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
@@ -7220,6 +7278,11 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                            if isinstance(last, dict) and "grammar_wins" in last:   # grammar=2 (serve/grammar.py)
+                                print(f"[strata] grammar drafts: {last.get('drafts_accepted')} of "
+                                      f"{last.get('drafts_offered')} drafts accepted, {last['grammar_wins']} windows "
+                                      f"checked, {last.get('grammar_fixed')} cut at a refused token, "
+                                      f"{last.get('grammar_fixed0')} first rows redrawn", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -8973,6 +9036,7 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+            plain_messages = messages                 # (for the fallback below: schema_in_prompt off needs the grammar)
             messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
@@ -9018,7 +9082,23 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            max_new_asked = max_new
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            gram = None
+            if validator is not None and not tools and not use_mcp:
+                # #3758: an engine that masks its sampler is held to the schema token by token (serve/grammar.py);
+                # the answer is still validated below.  Otherwise (or a schema llguidance cannot compile): as before.
+                gram = grammar_api.session_for(svc, req.get("response_format"), thinking)
+                if gram is not None:
+                    req = {**req, grammar_api.SAMPLING_KEY: gram}
+            if validator is not None and gram is None and not schema_in_prompt(req.get("response_format")):
+                # schema_in_prompt is off but nothing masks this answer: the model must be told the schema after all
+                print("[strata] response_format: schema_in_prompt is off, but this request is not grammar-constrained; "
+                      "the schema goes into the system prompt", flush=True)
+                messages, _ = prepare_format(req.get("response_format"), plain_messages, with_tools=bool(tools),
+                                             inject=True)
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new_asked, force=force, req=req,
+                                                     cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9237,6 +9317,7 @@ def make_handler(svc: Service):
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
+            plain_messages = messages                        # (for the fallback below: schema_in_prompt off needs the grammar)
             try:
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
             except ValueError as e:
@@ -9268,21 +9349,34 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
-            try:
+            def read_prompt(msgs, shown):
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
-                except ValueError:
-                    if shown is tools:
-                        raise
-                    shown = tools                            # too long with the kept tools: the request as sent
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
-            except ResponsesError:
-                raise
-            except ValueError as e:                          # too long for the context, an image without vision
-                raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
-                    from None
+                    try:
+                        return svc.prepare(msgs, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                           req=req, cancel=cancel), shown
+                    except ValueError:
+                        if shown is tools:
+                            raise
+                        shown = tools                        # too long with the kept tools: the request as sent
+                        return svc.prepare(msgs, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                           req=req, cancel=cancel), shown
+                except ResponsesError:
+                    raise
+                except ValueError as e:                      # too long for the context, an image without vision
+                    raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                        from None
+            (ids, thinking, max_new), shown = read_prompt(messages, shown)
+            gram = None
+            if validator is not None and not tools:          # #3758: as on the chat path (serve/grammar.py)
+                gram = grammar_api.session_for(svc, responses_api.text_format(req), thinking)
+                if gram is not None:
+                    req = {**req, grammar_api.SAMPLING_KEY: gram}
+            if validator is not None and gram is None and not schema_in_prompt(responses_api.text_format(req)):
+                print("[strata] text.format: schema_in_prompt is off, but this request is not grammar-constrained; "
+                      "the schema goes into the system prompt", flush=True)
+                messages, _ = prepare_format(responses_api.text_format(req), plain_messages, with_tools=bool(tools),
+                                             inject=True)
+                (ids, thinking, max_new), shown = read_prompt(messages, shown)
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))

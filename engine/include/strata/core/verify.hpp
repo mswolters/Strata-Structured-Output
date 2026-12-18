@@ -187,10 +187,29 @@ public:
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        sampling_.token_mask = token_mask_on_ ? token_mask_dev_ : nullptr;   // the grammar mask (set_token_mask) stays
         if (next_) next_->set_sampling(sp);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// GRAMMAR-CONSTRAINED DECODING (#3758): the allowed tokens of the NEXT window's head, a bitmask of `words` uint32
+    /// (strata::kernels::token_mask_words(n_vocab); bit v of word v / 32 set = token v allowed), host memory, read
+    /// before this returns.  Null (or words 0) clears it.  Set before every window: ~31 KB at a 248k vocabulary, copied
+    /// through a pinned buffer on the head's stream (cs_), so it is ordered before that window's sampling.  A set mask
+    /// makes run() sample the head itself (as a logit bias does), greedy requests included; masked tokens are never
+    /// picked.  ONE mask for EVERY row of the window: a window with drafts (MTP, suffix lookup) would need one mask per
+    /// row (the grammar state after each draft) - not supported, so grammar=1 runs without drafts (grammar=2 draws every row unmasked and redraws refused rows: resample_row).
+    /// The final stage's device only (a layer split forwards it); CUDA / HIP only (an error on Metal).
+    bool set_token_mask(const uint32_t* mask, int words, std::string& err);
+    bool token_mask_set() const { return next_ != nullptr && !last_stage() ? next_->token_mask_set() : token_mask_on_; }
+    /// GRAMMAR DRAFTS (grammar=2, #3758): on, run() samples the head itself for every request (greedy included, as a
+    /// set mask does: the same argmax kernel the masked path uses) and keeps no mask on the window - every row is
+    /// drawn unmasked; the engine checks the rows and calls resample_row for a refused one.  Off: as before.
+    void set_head_sampling_forced(bool on) { head_forced_ = on; if (next_) next_->set_head_sampling_forced(on); }
+    /// Row t of the LAST run() drawn again with `mask` (host, `words` uint32, as set_token_mask) from that window's
+    /// saved head logits, with the row's penalty history and counter grammar_resample_counter(pos0 + t); the window's
+    /// own token mask is left as it was.  -> `tok`.  Before the window's commit (the logits stay until the next run).
+    bool resample_row(int t, const uint32_t* mask, int words, int32_t& tok, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -402,11 +421,15 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) {
             slot_sp_[(size_t) slot] = sp;
             slot_sp_[(size_t) slot].logit_bias = slot < (int) slot_bias_dev_.size() ? slot_bias_dev_[(size_t) slot] : nullptr;   // the slot's own bias array (set_slot_logit_bias)
+            slot_sp_[(size_t) slot].token_mask = slot_mask_ptr(slot);   // and its grammar mask (set_slot_token_mask)
         }
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// A slot's logit bias (n_vocab floats; empty = none), added before the penalties and filters of its row, as a solo request's.  Reaches the last stage.
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
+    /// A slot's grammar mask for its row of the NEXT batch window (as set_token_mask; null clears).  One row per slot:
+    /// with --batch-mtp drafts a slot holds several rows, which would need a mask each - not supported yet.  After init_slots.
+    bool set_slot_token_mask(int slot, const uint32_t* mask, int words, std::string& err);
     /// The slot's reply tail for its penalty window: the `n` tokens its session consumed since the reply began (the last penalty_last_n are used), the
     /// fed-back head not included.  Set before every batch window that holds the slot while it has a penalty; reaches the last stage.
     void set_slot_history(int slot, const int32_t* tail, int64_t n) {
@@ -710,6 +733,25 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    // the grammar masks (set_token_mask / set_slot_token_mask): device words and their pinned staging - the solo
+    // mask, and slot_mask_cap_ slots' masks of token_mask_words(n_vocab_) words each; mask_ev_ follows the last copy
+    uint32_t* token_mask_dev_ = nullptr;
+    uint32_t* token_mask_pin_ = nullptr;
+    bool token_mask_on_ = false;
+    bool head_forced_ = false;           ///< set_head_sampling_forced (grammar=2)
+    uint32_t* resample_mask_dev_ = nullptr;   ///< resample_row's mask (its own: the window's stays) and staging
+    uint32_t* resample_mask_pin_ = nullptr;
+    uint32_t* slot_mask_dev_ = nullptr;
+    uint32_t* slot_mask_pin_ = nullptr;
+    int slot_mask_cap_ = 0;
+    std::vector<char> slot_mask_on_;
+    cudaEvent_t mask_ev_ = nullptr;
+    bool mask_ev_live_ = false;
+    const uint32_t* slot_mask_ptr(int slot) const {
+        return slot >= 0 && slot < (int) slot_mask_on_.size() && slot_mask_on_[(size_t) slot] && slot_mask_dev_ != nullptr
+            ? slot_mask_dev_ + (size_t) slot * (size_t) strata::kernels::token_mask_words((int) n_vocab_) : nullptr;
+    }
+    bool upload_mask(uint32_t* dev, uint32_t* pin, const uint32_t* mask, int words, std::string& err);
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
