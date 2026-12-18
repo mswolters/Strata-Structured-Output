@@ -273,6 +273,41 @@ experts set the pace, not the GPU kernels. Four alternating runs of each build (
 --ctx 16384 --chunk 1024 --repeats 2`, `--vram-reserve-gb 3`) gave a mean of 281 against 285 tok/s at 2,048 tokens
 and 267 against 267 tok/s at 4,096 tokens (plain against matrix cores); the runs vary by about 10%.
 
+### 6. Conversation parking (`--conversation-cache-mib`)
+
+The server (`--port` or `--serve`) keeps one conversation on the GPU. Before, a client that switched between two
+conversations (a main agent and its sub-agents, two chat windows) made the engine read the whole prompt again on
+every switch. Now the conversation that is about to be overwritten is parked in RAM, as in Strata's main engine,
+and a request that continues a parked conversation gets it back and reads only its new tokens.
+
+| Option | Effect |
+| --- | --- |
+| `--conversation-cache-mib N`, `--conversation-cache-slots N` | RAM for parked conversations and how many (default 4). Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. With more conversations than slots, the one unused longest leaves. |
+| `--conversation-cache-min-free-mib N` | RAM floor, default 2560. A park is skipped when less than the snapshot plus the floor is available. |
+
+What a parked conversation keeps: the K/V rows of the 8 attention layers (and the MTP layer), the recurrent state of
+the 32 GDP layers at its end and at its saved turn points, and its tokens. On the Nano-95B that is 6.2 KiB of K/V per
+token with `--kv q8_0`, plus 27.1 MiB of recurrent state per saved point. A request that continues the same
+conversation (the client sends the last reply back) parks nothing. Works with `--kv-resident` (the rows are copied
+from the K/V copy in RAM and the VRAM window is filled again on restore) and `--prefill-lend`. Pictures are not
+parked. Not tested yet: `--elastic` (a restore maps the K/V it needs first), MTP, more than one GPU and CUDA.
+
+The log shows each step:
+
+```
+[nc] conversation cache sized from the free RAM: 2560 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+[nc] conversation cache: parked 2203 tokens (121.9 MiB) in 34.2 ms; parked=1, 121.9 of 2560 MiB
+[nc] conversation cache: restored 2180 tokens (checkpoint) in 7.4 ms
+[nc-http] #3 JSON prompt=2197 cached=2180 pp=17 ...
+```
+
+Measured on an RX 9070 XT 16 GB (HIP, gfx1201), 62 GB RAM, `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`,
+`--ctx 32768 --kv q8_0 --vram-reserve-gb 3`, two conversations of about 2,000 tokens taking turns (6 requests): with
+the cache each return read 17 to 30 new tokens (`cached=1940` to `2187`); without it every request read its whole
+prompt (`cached=0`, 1,942 to 2,224 tokens, 3 to 6 s each). A park took 19 to 40 ms, a restore 6 to 12 ms. The same
+held with `--kv-resident 12288` and with `--kv-resident 1024` (a window smaller than the conversations). The answers
+were right in every run. They are not compared token for token: the engine is not bit-exact run to run (see above).
+
 ---
 
 ## Verification & Quality Gates

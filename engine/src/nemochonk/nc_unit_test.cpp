@@ -2874,6 +2874,49 @@ static bool test_lm_head_act_img_after_clobber() {
     return ok;
 }
 
+static bool test_conversation_cache_policy() {
+    struct St { int pos = 0; std::vector<int> tokens; };
+    struct Ent { std::vector<St> states; size_t bytes = 0; int resume = 0; };
+    auto st = [](std::vector<int> t) { St s; s.pos = (int)t.size(); s.tokens = std::move(t); return s; };
+    bool ok = true;
+    // A: system [1,2] | turn [1,2,3,4] | live [1,2,3,4,5,6]; B: live [1,2,9,9]
+    std::vector<Ent> es;
+    es.push_back({{st({1, 2}), st({1, 2, 3, 4}), st({1, 2, 3, 4, 5, 6})}, 100, 3});   // its last request resumed at 3
+    es.push_back({{st({1, 2, 9, 9})}, 50});
+    size_t used = 150;
+    const int qa[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    NcConvMatch m = nc_conv_best(es, qa, 7);
+    ok &= m.entry == 0 && m.state == 2 && m.pos == 6 && !nc_conv_borrows(es[0], m.state);
+    m = nc_conv_best(es, qa, 5);   // the live end is past max_match: the turn checkpoint of the last request is taken
+    ok &= m.entry == 0 && m.state == 1 && m.pos == 4 && !nc_conv_borrows(es[0], m.state);
+    const int qs[4] = {1, 2, 7, 7};  // a sibling sharing the system prompt borrows A's first state (older than 3)
+    m = nc_conv_best(es, qs, 3);
+    ok &= m.entry == 0 && m.state == 0 && m.pos == 2 && nc_conv_borrows(es[0], m.state);
+    const int qb[5] = {1, 2, 9, 9, 4};
+    m = nc_conv_best(es, qb, 4);
+    ok &= m.entry == 1 && m.pos == 4;
+    const int qn[3] = {5, 5, 5};
+    ok &= nc_conv_best(es, qn, 2).entry == -1;
+    // ties prefer the most recently used entry
+    es.push_back({{st({1, 2})}, 10});
+    used += 10;
+    m = nc_conv_best(es, qs, 3);
+    ok &= m.entry == 2 && m.pos == 2;
+    // superseded: B's live tokens are a prefix of the outgoing [1,2,9,9,4,4]
+    ok &= nc_conv_drop_superseded(es, std::vector<int>{1, 2, 9, 9, 4, 4}, used) == 2;   // B and the [1,2] entry
+    ok &= es.size() == 1 && used == 100;
+    // make room: slots and budget evict the oldest; an image above the budget is refused
+    es.push_back({{st({3})}, 60});
+    used += 60;
+    int ev = 0;
+    ok &= !nc_conv_make_room(es, used, 150, 4, 151, &ev) && ev == 0 && es.size() == 2;
+    ok &= nc_conv_make_room(es, used, 150, 4, 80, &ev) && ev == 1 && es.size() == 1 && used == 60;
+    ok &= nc_conv_make_room(es, used, 1000, 1, 10, &ev) && ev == 2 && es.empty() && used == 0;
+    ok &= !nc_conv_make_room(es, used, 1000, 0, 10, &ev);
+    std::printf("[PASS/CHECK] Conversation cache policy (match, borrow, superseded, LRU room): %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2899,6 +2942,7 @@ int main() {
     ok &= test_mxfp4_w1_grouped_non_mult16();
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
+    ok &= test_conversation_cache_policy();
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();

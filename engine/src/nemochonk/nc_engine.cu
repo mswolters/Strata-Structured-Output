@@ -6,6 +6,7 @@
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/core/conversation_memory.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +18,9 @@
 #include <numeric>
 #include <random>
 #include <thread>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace strata::nemochonk {
 
@@ -235,6 +239,8 @@ struct DsaCache {
     int ring = 0;
     void* k_host = nullptr;          // device pointers to the mapped host copy [max_ctx rows]
     void* v_host = nullptr;
+    void* k_host_cpu = nullptr;      // ... the same copy, host pointers (conversation parking copies rows from them)
+    void* v_host_cpu = nullptr;
     int32_t* slot_pos = nullptr;     // [ring] position held by each ring slot (-1 = none)
     NcVmmRange k_vmm;
     NcVmmRange v_vmm;
@@ -969,6 +975,8 @@ struct NcEngine::Impl {
                 err = "--kv-resident: cudaHostGetDevicePointer failed on GPU " + std::to_string(g.dev_id);
                 return false;
             }
+            dc.k_host_cpu = hk;
+            dc.v_host_cpu = hv;
             dc.ring = kv_resident;
             if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)kv_resident * kv_row_b, err))) return false;
             if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)kv_resident * kv_row_b, err))) return false;
@@ -1097,6 +1105,163 @@ struct NcEngine::Impl {
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
+
+    // ---- Conversation parking (--conversation-cache-mib) ----
+    // One parked conversation: the K/V rows [0, kv_n) of every DSA layer (K, V, indexer K, in dsa_idx order), then
+    // the MTP layer's rows [0, mtp_n), in one host block; `states` sorted by pos, the live end last.
+    struct ParkedConv {
+        std::vector<PrefixCheckpoint> states;
+        int kv_n = 0;
+        int mtp_n = 0;
+        std::unique_ptr<uint8_t[]> kv;
+        size_t bytes = 0;
+        int resume = 0;               // where its last request resumed (nc_conv_borrows)
+    };
+    std::vector<ParkedConv> parked;   // least recently used first
+    bool   cc_on = false;
+    size_t cc_budget = 0;
+    size_t cc_slots = 0;
+    uint64_t cc_floor = 0;
+    size_t cc_used = 0;
+    std::vector<int> dsa_gpu_slot;    // GPU slot of each DSA layer (by dsa_idx)
+    ParkedConv cc_incoming;           // the entry being restored, out of `parked` while the live one is parked
+
+    static size_t gdp_state_bytes(const NcConfig& cfg) {
+        return (size_t)(cfg.gdp_q_dim() + cfg.gdp_k_dim() + cfg.gdp_v_dim()) * 3 * 2 +
+               (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * sizeof(float);
+    }
+    static size_t state_bytes(const NcConfig& cfg, const PrefixCheckpoint& s) {
+        return gdp_state_bytes(cfg) * (size_t)cfg.num_gdp_layers + (size_t)cfg.dim * 2 +
+               (s.tokens.size() + s.mtp_tokens.size()) * sizeof(int);
+    }
+    size_t kv_row_set_bytes(const NcConfig& cfg) const {   // K + V + indexer K of one row of one layer
+        const NcKvType kt = dsa_caches.empty() ? (mtp.loaded ? mtp.cache.kv_type : NcKvType::BF16) : dsa_caches[0].kv_type;
+        return 2 * nc_kv_row_bytes(cfg.head_dim, kt) + (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16);
+    }
+
+    // Copies the GDP conv+ssm states and the saved last hidden state into `cp` (queued on each GPU's stream; the
+    // caller synchronizes).
+    bool copy_gdp_out(const NcConfig& cfg, PrefixCheckpoint& cp) {
+        const size_t q_bytes = (size_t)cfg.gdp_q_dim() * 3 * 2;
+        const size_t k_bytes = (size_t)cfg.gdp_k_dim() * 3 * 2;
+        const size_t v_bytes = (size_t)cfg.gdp_v_dim() * 3 * 2;
+        const size_t s_bytes = (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * sizeof(float);
+        cp.gdp.resize((size_t)cfg.num_gdp_layers);
+        for (const auto& bw : blocks) {
+            if (bw.spec.mixer != MixerKind::GDP) continue;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            if (cudaSetDevice(g.dev_id) != cudaSuccess) return false;
+            const auto& gs = gdp_states[(size_t)bw.spec.gdp_idx];
+            auto& snap = cp.gdp[(size_t)bw.spec.gdp_idx];
+            snap.q_conv.resize(q_bytes);
+            snap.k_conv.resize(k_bytes);
+            snap.v_conv.resize(v_bytes);
+            snap.ssm.resize(s_bytes);
+            if (cudaMemcpyAsync(snap.q_conv.data(), gs.q_conv, q_bytes, cudaMemcpyDeviceToHost, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(snap.k_conv.data(), gs.k_conv, k_bytes, cudaMemcpyDeviceToHost, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(snap.v_conv.data(), gs.v_conv, v_bytes, cudaMemcpyDeviceToHost, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(snap.ssm.data(),    gs.ssm,    s_bytes, cudaMemcpyDeviceToHost, g.stream) != cudaSuccess)
+                return false;
+        }
+        auto& gl = gpus.back();
+        if (cudaSetDevice(gl.dev_id) != cudaSuccess) return false;
+        cp.saved_last_h.resize((size_t)cfg.dim);
+        return cudaMemcpyAsync(cp.saved_last_h.data(), gl.d_saved_last_h, (size_t)cfg.dim * 2,
+                               cudaMemcpyDeviceToHost, gl.stream) == cudaSuccess;
+    }
+
+    // The other way: puts the states of `cp` back on the GPUs (queued; the caller synchronizes).
+    bool copy_gdp_in(const NcConfig& cfg, const PrefixCheckpoint& cp) {
+        const size_t q_bytes = (size_t)cfg.gdp_q_dim() * 3 * 2;
+        const size_t k_bytes = (size_t)cfg.gdp_k_dim() * 3 * 2;
+        const size_t v_bytes = (size_t)cfg.gdp_v_dim() * 3 * 2;
+        const size_t s_bytes = (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * sizeof(float);
+        for (const auto& bw : blocks) {
+            if (bw.spec.mixer != MixerKind::GDP) continue;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            if (cudaSetDevice(g.dev_id) != cudaSuccess) return false;
+            auto& gs = gdp_states[(size_t)bw.spec.gdp_idx];
+            const auto& snap = cp.gdp[(size_t)bw.spec.gdp_idx];
+            if (cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream) != cudaSuccess ||
+                cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream) != cudaSuccess)
+                return false;
+        }
+        auto& gl = gpus.back();
+        if (cudaSetDevice(gl.dev_id) != cudaSuccess) return false;
+        return cudaMemcpyAsync(gl.d_saved_last_h, cp.saved_last_h.data(), (size_t)cfg.dim * 2,
+                               cudaMemcpyHostToDevice, gl.stream) == cudaSuccess;
+    }
+
+    // Copies K/V rows between the GPUs and the host block `host`, laid out as every DSA layer's K, V and indexer K
+    // for `lay_n` rows (in dsa_idx order), then the MTP layer's for `lay_mtp` rows. Copies the first `kv_n` (DSA) and
+    // `mtp_n` (MTP) rows of each; to_host: GPU -> RAM. Queued; the caller synchronizes.
+    // --kv-resident: K and V are copied from / to the full copy in pinned RAM (after a wait for the GPUs), and a
+    // restore refills the VRAM ring with the newest rows it holds and tags its slots, as the appends leave it.
+    bool copy_kv_rows(const NcConfig& cfg, uint8_t* host, int lay_n, int lay_mtp, int kv_n, int mtp_n, bool to_host) {
+        bool any_ring = mtp.loaded && mtp.cache.ring > 0;
+        for (const auto& dc : dsa_caches) any_ring = any_ring || dc.ring > 0;
+        if (any_ring && !sync_all()) return false;
+        size_t off = 0;
+        auto one = [&](GpuCtx& g, const DsaCache& dc, int lay, int rows) -> bool {
+            const size_t kr = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+            const size_t ir = (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16);
+            if (cudaSetDevice(g.dev_id) != cudaSuccess) return false;
+            void* dev[3] = {dc.k_cache, dc.v_cache, dc.idx_k_cache};
+            const size_t row[3] = {kr, kr, ir};
+            for (int j = 0; j < 3; ++j) {
+                const size_t nb = (size_t)rows * row[j];
+                if (dc.ring > 0 && j < 2) {
+                    uint8_t* full = static_cast<uint8_t*>(j == 0 ? dc.k_host_cpu : dc.v_host_cpu);
+                    if (to_host) {
+                        std::memcpy(host + off, full, nb);
+                    } else {
+                        std::memcpy(full, host + off, nb);
+                        // the ring: slot p % ring holds row p for the newest min(rows, ring) rows
+                        uint8_t* ring = static_cast<uint8_t*>(dev[j]);
+                        for (int p = std::max(0, rows - dc.ring); p < rows;) {
+                            const int slot = p % dc.ring;
+                            const int cnt = std::min(rows - p, dc.ring - slot);
+                            if (cudaMemcpyAsync(ring + (size_t)slot * kr, host + off + (size_t)p * kr, (size_t)cnt * kr,
+                                                cudaMemcpyHostToDevice, g.stream) != cudaSuccess)
+                                return false;
+                            p += cnt;
+                        }
+                    }
+                } else if (nb > 0) {
+                    const cudaError_t e = to_host
+                        ? cudaMemcpyAsync(host + off, dev[j], nb, cudaMemcpyDeviceToHost, g.stream)
+                        : cudaMemcpyAsync(dev[j], host + off, nb, cudaMemcpyHostToDevice, g.stream);
+                    if (e != cudaSuccess) return false;
+                }
+                off += (size_t)lay * row[j];
+            }
+            if (dc.ring > 0 && !to_host) {
+                std::vector<int32_t> tags((size_t)dc.ring, -1);
+                for (int p = std::max(0, rows - dc.ring); p < rows; ++p) tags[(size_t)(p % dc.ring)] = p;
+                if (cudaStreamSynchronize(g.stream) != cudaSuccess ||
+                    cudaMemcpy(dc.slot_pos, tags.data(), tags.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return false;
+            }
+            return true;
+        };
+        for (size_t i = 0; i < dsa_caches.size(); ++i) {
+            if (!one(gpus[(size_t)dsa_gpu_slot[i]], dsa_caches[i], lay_n, kv_n)) return false;
+        }
+        if (mtp.loaded && lay_mtp > 0) {
+            if (!one(gpus[(size_t)mtp.gpu_slot], mtp.cache, lay_mtp, mtp_n)) return false;
+        }
+        return true;
+    }
+
+    bool sync_all() {
+        for (auto& g : gpus) {
+            if (cudaSetDevice(g.dev_id) != cudaSuccess) return false;
+            if (cudaStreamSynchronize(g.stream) != cudaSuccess) return false;
+        }
+        return true;
+    }
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -3279,7 +3444,12 @@ void NcEngine::unload() {
     impl_->mtp_gguf_bpref.clear();
     impl_->checkpoints.clear();
     impl_->prefix_kv.clear();
+    impl_->parked.clear();
+    impl_->cc_used = 0;
+    impl_->cc_on = false;
+    impl_->dsa_gpu_slot.clear();
     cur_pos_ = 0;
+    last_resume_ = 0;
     active_tokens_.clear();
 }
 
@@ -4404,8 +4574,236 @@ bool NcEngine::save_prefix_checkpoint() {
     return true;
 }
 
+void NcEngine::set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib) {
+    auto& I = *impl_;
+    I.parked.clear();
+    I.cc_used = 0;
+    I.cc_on = false;
+    I.cc_floor = (uint64_t)std::max<int64_t>(0, min_free_mib) << 20;
+    if (mib <= 0) return;
+    if (slots <= 0) {
+        std::fprintf(stderr, "[nc] conversation cache: off (--conversation-cache-slots 0)\n");
+        return;
+    }
+    I.dsa_gpu_slot.assign((size_t)cfg_.num_dsa_layers, 0);
+    for (const auto& bw : I.blocks) {
+        if (bw.spec.mixer == MixerKind::DSA_MQA && bw.spec.dsa_idx >= 0 && bw.spec.dsa_idx < cfg_.num_dsa_layers)
+            I.dsa_gpu_slot[(size_t)bw.spec.dsa_idx] = bw.gpu_slot;
+    }
+    I.cc_budget = (size_t)mib << 20;
+    I.cc_slots = (size_t)slots;
+    I.cc_on = true;
+    const double per_tok = (double)I.kv_row_set_bytes(cfg_) *
+                           (double)(cfg_.num_dsa_layers + (I.mtp.loaded ? 1 : 0)) / 1024.0;
+    std::fprintf(stderr, "[nc] conversation cache: %lld MiB for up to %d parked conversations (K/V %.1f KiB per token, "
+                         "%.1f MiB of recurrent state per snapshot), RAM floor %lld MiB\n",
+                 (long long)mib, slots, per_tok,
+                 (double)(Impl::gdp_state_bytes(cfg_) * (size_t)cfg_.num_gdp_layers) / (1024.0 * 1024.0),
+                 (long long)min_free_mib);
+}
+
+bool NcEngine::conversation_cache_on() const { return impl_ && impl_->cc_on; }
+
+// How many prompt tokens the live state serves without a parked conversation: an exact append, or the longest
+// valid checkpoint of the ring (what reuse_prefix's own path would reuse).
+int NcEngine::live_prefix_match(const int* token_ids, int max_match) const {
+    if (cur_pos_ > 0 && cur_pos_ <= max_match &&
+        (int)active_tokens_.size() == cur_pos_ &&
+        (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
+        (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
+        bool match = true;
+        for (int i = 0; i < cur_pos_; ++i) {
+            if (active_tokens_[(size_t)i] < 0 || active_tokens_[(size_t)i] != token_ids[i] ||
+                impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) { match = false; break; }
+        }
+        if (match) return cur_pos_;
+    }
+    const int idx = impl_->prefix_kv.find_best_checkpoint_idx(token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+    return idx >= 0 ? impl_->checkpoints[(size_t)idx].pos : 0;
+}
+
+// Parks the live conversation (its K/V rows, the valid checkpoints on its path and its live end). Returns false only
+// on a GPU error; a park the cache or the RAM cannot take is skipped with one line.
+bool NcEngine::park_live(std::string& err) {
+    auto& I = *impl_;
+    const int n = cur_pos_;
+    auto skip = [&](const std::string& why) {
+        std::fprintf(stderr, "[nc] conversation cache: %d tokens not parked: %s\n", n, why.c_str());
+        return true;
+    };
+    if (n <= 0) return true;
+    if ((int)active_tokens_.size() != n || (int)I.prefix_kv.kv_tokens.size() < n) return skip("its K/V does not match its tokens");
+    for (int i = 0; i < n; ++i) {
+        const int t = active_tokens_[(size_t)i];
+        if (t < 0) return skip("it holds an image");
+        if (I.prefix_kv.kv_tokens[(size_t)i] != t) return skip("its K/V does not match its tokens");
+    }
+    if (I.mtp.loaded && (I.mtp.pos < 0 || I.mtp.pos > (int)I.prefix_kv.mtp_kv_tokens.size()))
+        return skip("its MTP K/V does not match its tokens");
+
+    auto t0 = std::chrono::steady_clock::now();
+    Impl::ParkedConv e;
+    for (const auto& cp : I.checkpoints) {
+        if (cp.pos >= n || !I.prefix_kv.checkpoint_valid(cp, I.mtp.loaded)) continue;
+        if (I.mtp.loaded && cp.mtp_pos > I.mtp.pos) continue;
+        bool dup = false;
+        for (const auto& s : e.states) dup = dup || s.pos == cp.pos;
+        if (!dup) e.states.push_back(cp);
+    }
+    std::sort(e.states.begin(), e.states.end(), [](const auto& a, const auto& b) { return a.pos < b.pos; });
+    Impl::PrefixCheckpoint live;
+    live.pos = n;
+    live.mtp_pos = I.mtp.loaded ? I.mtp.pos : 0;
+    live.tokens = active_tokens_;
+    if (I.mtp.loaded && live.mtp_pos > 0)
+        live.mtp_tokens.assign(I.prefix_kv.mtp_kv_tokens.begin(), I.prefix_kv.mtp_kv_tokens.begin() + live.mtp_pos);
+    e.kv_n = n;
+    e.mtp_n = live.mtp_pos;
+    const size_t kv_bytes = I.kv_row_set_bytes(cfg_) * ((size_t)cfg_.num_dsa_layers * (size_t)n +
+                                                        (I.mtp.loaded ? (size_t)e.mtp_n : 0));
+    size_t bytes = kv_bytes + Impl::state_bytes(cfg_, live);
+    for (const auto& s : e.states) bytes += Impl::state_bytes(cfg_, s);
+
+    if (bytes > I.cc_budget)
+        return skip(std::to_string(bytes >> 20) + " MiB do not fit in the cache (" + std::to_string(I.cc_budget >> 20) + " MiB)");
+    const int superseded = nc_conv_drop_superseded(I.parked, active_tokens_, I.cc_used);
+    int evicted = 0;
+    if (!nc_conv_make_room(I.parked, I.cc_used, I.cc_budget, I.cc_slots, bytes, &evicted)) return skip("no room in the cache");
+    // RAM floor: the snapshot plus --conversation-cache-min-free-mib must be available. The oldest parked
+    // conversations leave while that is short, until one leaves without the RAM showing it.
+    auto available = [&]() -> std::optional<uint64_t> {
+        const auto mem = strata::core::sample_host_memory();
+        return mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+    };
+    std::optional<uint64_t> avail = available();
+    while (!strata::core::conversation_memory_admit(avail, bytes, I.cc_floor) && avail && !I.parked.empty()) {
+        const size_t gone = I.parked.front().bytes;
+        I.cc_used -= gone;
+        I.parked.erase(I.parked.begin());
+        ++evicted;
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+        const std::optional<uint64_t> now = available();
+        const bool progress = now && *now > *avail && (*now - *avail >= gone / 2 || *now - *avail >= (64ull << 20));
+        avail = now;
+        if (!progress) break;
+    }
+    if (!strata::core::conversation_memory_admit(avail, bytes, I.cc_floor)) {
+        return skip(avail ? std::to_string(*avail >> 20) + " MiB of RAM available, the snapshot (" + std::to_string(bytes >> 20) +
+                                " MiB) plus the floor (" + std::to_string(I.cc_floor >> 20) + " MiB) is more"
+                          : std::string("the available RAM cannot be read"));
+    }
+    e.kv.reset(new (std::nothrow) uint8_t[kv_bytes]);
+    if (!e.kv) return skip("allocation of " + std::to_string(kv_bytes >> 20) + " MiB failed");
+    if (!I.copy_gdp_out(cfg_, live) || !I.copy_kv_rows(cfg_, e.kv.get(), e.kv_n, e.mtp_n, e.kv_n, e.mtp_n, true) ||
+        !I.sync_all()) {
+        err = std::string("conversation cache: park failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    e.states.push_back(std::move(live));
+    e.bytes = bytes;
+    e.resume = last_resume_;
+    I.parked.push_back(std::move(e));
+    I.cc_used += bytes;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[nc] conversation cache: parked %d tokens (%.1f MiB) in %.1f ms; parked=%zu, %.1f of %zu MiB",
+                 n, (double)bytes / (1024.0 * 1024.0), ms, I.parked.size(), (double)I.cc_used / (1024.0 * 1024.0),
+                 I.cc_budget >> 20);
+    if (superseded > 0) std::fprintf(stderr, ", %d superseded", superseded);
+    if (evicted > 0) std::fprintf(stderr, ", %d evicted", evicted);
+    std::fprintf(stderr, "\n");
+    return true;
+}
+
+// Restores state `state` of cc_incoming: its K/V rows, its recurrent state, its tokens; the checkpoints at or below
+// it become the ring. Returns the restored position, -1 on a GPU error.
+int NcEngine::restore_parked(const NcConvMatch& m, std::string& err) {
+    auto& I = *impl_;
+    auto& e = I.cc_incoming;
+    const auto& s = e.states[(size_t)m.state];
+    auto t0 = std::chrono::steady_clock::now();
+    const int mtp_rows = I.mtp.loaded ? std::min(s.mtp_pos, e.mtp_n) : 0;
+    if (!I.ensure_kv_mapped(std::max(s.pos, mtp_rows), cfg_, opts_, stats_, err)) {
+        reset_state();
+        return -1;
+    }
+    if (!I.copy_kv_rows(cfg_, e.kv.get(), e.kv_n, e.mtp_n, s.pos, mtp_rows, false) || !I.copy_gdp_in(cfg_, s) ||
+        !I.sync_all()) {
+        err = std::string("conversation cache: restore failed: ") + cudaGetErrorString(cudaGetLastError());
+        reset_state();
+        return -1;
+    }
+    I.prefix_kv.kv_tokens = s.tokens;
+    if (I.mtp.loaded) I.prefix_kv.mtp_kv_tokens = s.mtp_tokens;
+    I.checkpoints.clear();
+    for (const auto& c : e.states) {
+        if (c.pos > s.pos) break;
+        I.checkpoints.push_back(c);
+    }
+    while (I.checkpoints.size() > Impl::kMaxCheckpoints) I.checkpoints.erase(I.checkpoints.begin());
+    cur_pos_ = s.pos;
+    if (I.mtp.loaded) I.mtp.pos = s.mtp_pos;
+    active_tokens_ = s.tokens;
+    if (I.suffix_drafter) {
+        I.suffix_drafter->reset();
+        I.suffix_synced_len = 0;
+    }
+    I.mtp_accept_ema = 0.70;
+    I.mtp_eff_depth = opts_.mtp_depth;
+    I.mtp_cooldown = 0;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[nc] conversation cache: restored %d tokens (%s) in %.1f ms\n", s.pos,
+                 m.state + 1 == (int)e.states.size() ? "live end" : "checkpoint", ms);
+    return s.pos;
+}
+
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
     (void)err;
+    if (impl_->cc_on) {
+        // Conversation parking: restore the parked conversation that shares more of this prompt than the live one,
+        // and park the live one before its tail is overwritten.
+        auto& I = *impl_;
+        const int max_match = std::max(0, prompt_len - 1);
+        const int live = token_ids ? live_prefix_match(token_ids, max_match) : 0;
+        const NcConvMatch pm = token_ids ? nc_conv_best(I.parked, token_ids, max_match) : NcConvMatch{};
+        const bool incoming = pm.entry >= 0 && pm.pos > live;
+        const bool borrow = incoming && nc_conv_borrows(I.parked[(size_t)pm.entry], pm.state);
+        if (incoming) {
+            I.cc_incoming = std::move(I.parked[(size_t)pm.entry]);
+            I.parked.erase(I.parked.begin() + pm.entry);
+            I.cc_used -= I.cc_incoming.bytes;
+        }
+        if (cur_pos_ > 0 && (incoming || live < cur_pos_)) {
+            // The request resumes at a state the previous request saved: the same conversation going on, which only
+            // loses the previous reply as it was generated (its client sent it back re-rendered). Not parked.
+            if (!incoming && live > 0 && live > last_resume_) {
+                std::fprintf(stderr, "[nc] conversation cache: park not needed (the request resumes at %d of %d tokens, "
+                                     "a state of the previous request)\n", live, cur_pos_);
+            } else if (!park_live(err)) {
+                if (incoming) { I.parked.push_back(std::move(I.cc_incoming)); I.cc_used += I.parked.back().bytes; }
+                reset_state();
+                return -1;
+            }
+        }
+        last_resume_ = live;
+        if (incoming) {
+            const int r = restore_parked(pm, err);
+            last_resume_ = std::max(0, r);
+            if (borrow || r < 0) {
+                // the entry stays parked (most recently used); the oldest leave if the park above filled the cache
+                const size_t b = I.cc_incoming.bytes;
+                while (!I.parked.empty() && (I.parked.size() >= I.cc_slots || I.cc_used + b > I.cc_budget)) {
+                    I.cc_used -= I.parked.front().bytes;
+                    I.parked.erase(I.parked.begin());
+                }
+                I.parked.push_back(std::move(I.cc_incoming));
+                I.cc_used += b;
+            }
+            I.cc_incoming = Impl::ParkedConv{};
+            return r;
+        }
+    }
     if (!token_ids || prompt_len <= 1) {
         reset_state();
         return 0;

@@ -4,9 +4,11 @@
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
+#include "strata/core/conversation_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -165,6 +167,12 @@ void print_usage() {
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
+        "  --conversation-cache-mib N  RAM for parked conversations with --serve/--port, so alternating\n"
+        "                         conversations reuse their prompts (default: 40%% of the RAM left above the floor\n"
+        "                         after the model loads, at most 8192, in steps of 256, off under 1024; 0 = off)\n"
+        "  --conversation-cache-slots N  Most parked conversations (default: 4; 0 = off)\n"
+        "  --conversation-cache-min-free-mib N  RAM floor: a park is skipped when less than the snapshot plus\n"
+        "                         N MiB is available (default: 2560)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -549,6 +557,9 @@ int main(int argc, char** argv) {
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
+    int64_t conv_cache_mib = -1;          // -1: not given, a server sizes it from the free RAM; 0: off
+    int conv_cache_slots = 4;
+    int64_t conv_cache_min_free_mib = 2560;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -625,6 +636,20 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-check") mtp_check_n = std::atoi(nx().c_str());
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+                 a == "--conversation-cache-min-free-mib") {
+            const std::string value = nx();
+            int64_t number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            const int64_t limit = (a == "--conversation-cache-slots") ? INT32_MAX : INT64_MAX / (1024 * 1024);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
+                std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
+                return 2;
+            }
+            if (a == "--conversation-cache-mib") conv_cache_mib = number;
+            else if (a == "--conversation-cache-min-free-mib") conv_cache_min_free_mib = number;
+            else conv_cache_slots = (int)number;
+        }
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
     }
 
@@ -659,6 +684,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (do_serve || http_port > 0) {
+        // Conversation parking, as the main engine's server: without --conversation-cache-mib the budget comes from
+        // the RAM that is free now that the model is loaded.
+        if (conv_cache_mib < 0) {
+            if (conv_cache_slots > 0) {
+                conv_cache_mib = strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(),
+                                                                           conv_cache_min_free_mib);
+                if (conv_cache_mib > 0)
+                    std::fprintf(stderr, "[nc] conversation cache sized from the free RAM: %lld MiB for up to %d parked "
+                                         "conversations (--conversation-cache-mib N sets it, 0 turns it off)\n",
+                                 (long long)conv_cache_mib, conv_cache_slots);
+                else
+                    std::fprintf(stderr, "[nc] conversation cache off: not enough free RAM to park conversations "
+                                         "(--conversation-cache-mib N asks for one anyway)\n");
+            } else {
+                conv_cache_mib = 0;
+            }
+        }
+        eng.set_conversation_cache(conv_cache_mib, conv_cache_slots, conv_cache_min_free_mib);
+    }
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
         http_cfg.port = http_port;

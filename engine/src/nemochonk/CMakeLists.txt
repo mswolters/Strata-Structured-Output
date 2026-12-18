@@ -114,6 +114,8 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+# --conversation-cache-*: the RAM reading (MemAvailable, cgroup limits) the main engine parks by
+list(APPEND _nc_core_srcs ${_engine_root}/src/core/conversation_memory.cpp)
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}

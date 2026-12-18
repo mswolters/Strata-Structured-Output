@@ -258,6 +258,77 @@ struct NcPrefixKvTracker {
     }
 };
 
+// ---- Conversation parking (--conversation-cache-mib / -slots / -min-free-mib) ----
+// A parked conversation keeps its K/V rows in RAM and a list of `states` (KV+GDP snapshots, each with `pos` and
+// `tokens`), sorted by pos, the live end last. The helpers below hold the cache's rules; the entries are kept oldest
+// first (least recently used at the front).
+struct NcConvMatch {
+    int entry = -1;
+    int state = -1;
+    int pos = 0;
+};
+
+// The parked state with the longest token prefix of `ids` (at most `max_match` tokens). Ties prefer the most
+// recently used entry.
+template <typename Entry>
+NcConvMatch nc_conv_best(const std::vector<Entry>& entries, const int* ids, int max_match) {
+    NcConvMatch best;
+    for (size_t i = entries.size(); i-- > 0;) {
+        const auto& states = entries[i].states;
+        for (size_t s = 0; s < states.size(); ++s) {
+            const auto& st = states[s];
+            if (st.pos <= best.pos || st.pos > max_match || (int)st.tokens.size() != st.pos) continue;
+            if (!std::equal(st.tokens.begin(), st.tokens.end(), ids)) continue;
+            best.entry = (int)i;
+            best.state = (int)s;
+            best.pos = st.pos;
+        }
+    }
+    return best;
+}
+
+// `resume` of an entry is where its last request resumed (the prefix it reused). A match on a state that request saved
+// (past `resume`: the live end, the turn boundary, the end of the prompt) is that conversation going on, its client
+// having re-rendered the last reply: the entry is taken out of the cache. A match on an older state is another
+// conversation that shares its start (a sibling sub-agent with the same history): the state is copied and the entry
+// stays parked.
+template <typename Entry>
+bool nc_conv_borrows(const Entry& e, int state) {
+    return state >= 0 && state < (int)e.states.size() && e.states[(size_t)state].pos < e.resume;
+}
+
+// Drops the entries whose live tokens the outgoing conversation `live` starts with: it only appended to them, so its
+// snapshot serves every resume they could. Returns how many were dropped.
+template <typename Entry>
+int nc_conv_drop_superseded(std::vector<Entry>& entries, const std::vector<int>& live, size_t& used) {
+    int dropped = 0;
+    for (size_t i = 0; i < entries.size();) {
+        const auto& t = entries[i].states.back().tokens;
+        if (!t.empty() && t.size() <= live.size() && std::equal(t.begin(), t.end(), live.begin())) {
+            used -= entries[i].bytes;
+            entries.erase(entries.begin() + (std::ptrdiff_t)i);
+            ++dropped;
+            continue;
+        }
+        ++i;
+    }
+    return dropped;
+}
+
+// Makes room for an image of `incoming` bytes: the oldest entries leave while the slots are full or the budget would
+// be exceeded. False (nothing evicted) when the image is larger than the budget or there are no slots.
+template <typename Entry>
+bool nc_conv_make_room(std::vector<Entry>& entries, size_t& used, size_t budget, size_t slots, size_t incoming,
+                       int* evicted = nullptr) {
+    if (slots == 0 || incoming > budget) return false;
+    while (!entries.empty() && (entries.size() >= slots || used > budget - incoming)) {
+        used -= entries.front().bytes;
+        entries.erase(entries.begin());
+        if (evicted) ++*evicted;
+    }
+    return true;
+}
+
 class NcEngine {
 public:
     NcEngine();
@@ -279,6 +350,13 @@ public:
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+
+    // Conversation parking: up to `slots` conversations in `mib` MiB of RAM; a park is skipped when less than the
+    // snapshot plus `min_free_mib` MiB of RAM is available. mib or slots 0 = off (the default). Prints one line.
+    // With the cache on, reuse_prefix() restores the parked conversation that shares the longest prefix with the
+    // prompt (when it shares more than the live one) and parks the live conversation before overwriting it.
+    void set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib);
+    bool conversation_cache_on() const;
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -331,6 +409,9 @@ public:
     int max_ctx() const { return opts_.max_ctx; }
 
 private:
+    int live_prefix_match(const int* token_ids, int max_match) const;
+    bool park_live(std::string& err);
+    int restore_parked(const NcConvMatch& m, std::string& err);
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
@@ -347,6 +428,7 @@ private:
     NcStats stats_;
     int cur_pos_ = 0;
     std::vector<int> active_tokens_;
+    int last_resume_ = 0;       // the prefix the previous reuse_prefix() reused (conversation parking)
 };
 
 
