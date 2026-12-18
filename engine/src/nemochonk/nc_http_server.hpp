@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -46,6 +47,23 @@ static inline void nc_close_sock(nc_sock_t s) { if (s >= 0) ::close(s); }
 #endif
 
 namespace strata::nemochonk {
+
+// Shutdown request set by SIGINT/SIGTERM/SIGHUP (Ctrl+C/Ctrl+Break/close on Windows). Holds the signal
+// number. The handler only touches this flag (async-signal-safe); a second signal exits at once.
+static volatile sig_atomic_t g_nc_stop_signal = 0;
+static inline bool nc_stop_requested() { return g_nc_stop_signal != 0; }
+#ifdef _WIN32
+static BOOL WINAPI nc_console_ctrl_handler(DWORD) {
+    if (g_nc_stop_signal) TerminateProcess(GetCurrentProcess(), 130);
+    g_nc_stop_signal = 2;
+    return TRUE;
+}
+#else
+static void nc_stop_signal_handler(int sig) {
+    if (g_nc_stop_signal) _exit(128 + sig);
+    g_nc_stop_signal = sig;
+}
+#endif
 
 struct NcHttpServerConfig {
     std::string host = "127.0.0.1";
@@ -604,6 +622,21 @@ inline int run_openai_http_server(NcEngine& eng,
 #else
     ::signal(SIGPIPE, SIG_IGN);
 #endif
+    g_nc_stop_signal = 0;
+#ifdef _WIN32
+    SetConsoleCtrlHandler(nc_console_ctrl_handler, TRUE);
+#else
+    {
+        // No SA_RESTART: a signal during a blocking call makes it return EINTR.
+        struct sigaction sa{};
+        sa.sa_handler = nc_stop_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        ::sigaction(SIGINT, &sa, nullptr);
+        ::sigaction(SIGTERM, &sa, nullptr);
+        ::sigaction(SIGHUP, &sa, nullptr);
+    }
+#endif
 
     nc_sock_t srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv == NC_INVALID_SOCK) {
@@ -662,7 +695,16 @@ inline int run_openai_http_server(NcEngine& eng,
 
     uint64_t req_counter = 0;
 
-    for (;;) {
+    while (!nc_stop_requested()) {
+        // Wake at least once a second so a stop request is seen even if the signal arrived just before the wait.
+        {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(srv, &rfds);
+            timeval wait_tv{1, 0};
+            const int sr = ::select((int)srv + 1, &rfds, nullptr, nullptr, &wait_tv);
+            if (sr <= 0) continue;
+        }
         sockaddr_in cli_addr{};
 #ifdef _WIN32
         int cli_len = sizeof(cli_addr);
@@ -1115,7 +1157,7 @@ inline int run_openai_http_server(NcEngine& eng,
             return gen_cnt < max_tokens;
         };
 
-        while (client_alive && gen_cnt < max_tokens) {
+        while (client_alive && gen_cnt < max_tokens && !nc_stop_requested()) {
             if (!consume_token(next_id)) break;
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
@@ -1233,8 +1275,11 @@ inline int run_openai_http_server(NcEngine& eng,
         nc_close_sock(cli);
     }
 
+    std::fprintf(stderr, "[nc-http] shutting down (signal %d), saving expert profile\n", (int)g_nc_stop_signal);
+    std::fflush(stderr);
     nc_close_sock(srv);
 #ifdef _WIN32
+    SetConsoleCtrlHandler(nc_console_ctrl_handler, FALSE);
     WSACleanup();
 #endif
     return 0;
