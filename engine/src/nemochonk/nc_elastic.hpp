@@ -4,13 +4,42 @@
 // and returning them on reset_state().
 #pragma once
 
-#include <cuda.h>
-#include <cuda_runtime.h>
-
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(STRATA_USE_HIP)
+
+// HIP build: the CUDA driver VMM API is not ported, so --elastic is not available on AMD.
+// nc_vmm_granularity() returns 0, which makes the engine refuse --elastic with its existing error.
+namespace strata::nemochonk {
+
+inline uint64_t nc_vmm_granularity(int) { return 0; }
+inline uint64_t nc_vmm_chunk_new(int, uint64_t) { return 0; }
+inline void nc_vmm_chunk_free(uint64_t) {}
+
+class NcVmmRange {
+public:
+    bool reserve(int, uint64_t) { return false; }
+    void release() {}
+    uint8_t* base() const { return nullptr; }
+    uint64_t granularity() const { return 0; }
+    int64_t chunks() const { return 0; }
+    bool mapped(int64_t) const { return false; }
+    int64_t mapped_prefix() const { return 0; }
+    uint64_t mapped_bytes() const { return 0; }
+    uint64_t unmap(int64_t) { return 0; }
+    template <class TakeFn>
+    bool map_range(int64_t, int64_t, TakeFn&&) { return false; }
+};
+
+}  // namespace strata::nemochonk
+
+#else  // CUDA
+
+#include <cuda.h>
+#include <cuda_runtime.h>
 
 namespace strata::nemochonk {
 
@@ -216,3 +245,5 @@ private:
 };
 
 }  // namespace strata::nemochonk
+
+#endif  // STRATA_USE_HIP

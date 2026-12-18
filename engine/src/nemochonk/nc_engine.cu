@@ -2367,8 +2367,12 @@ struct NcEngine::Impl {
                 }
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
+#if defined(STRATA_USE_HIP)
+            const bool mxfp4_tc_shape = false;   // no MXFP4 TC kernels on HIP: keep groups within the plain kernel's 8-token limit
+#else
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
+#endif
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
             const size_t max_gpu_g  = (T >= 32 && g.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && peer.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;

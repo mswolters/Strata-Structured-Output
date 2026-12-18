@@ -2263,7 +2263,12 @@ int main() {
     ok &= test_kquant_cuda_and_cpu_parity();
     ok &= test_fused_q8_epilogues();
     ok &= test_mqa16_and_256k_dsa_topk();
+#if defined(STRATA_USE_HIP)
+    // nc_globaltimer_ns() reads 0 on AMD, so k_wait_flag_ge's 5 ms timeout falls back to 100M spin iterations (minutes).
+    std::printf("[SKIP] Peer Direct Signal tests on HIP: no GPU wall-clock timeout in k_wait_flag_ge yet\n");
+#else
     ok &= test_peer_direct_signal_mxfp4();
+#endif
     ok &= test_q8_1_subnormal_zero();
     ok &= test_mxfp4_w1_grouped_non_mult16();
     ok &= test_router_topk_nonfinite_logits();
@@ -2271,7 +2276,11 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
+#if defined(STRATA_USE_HIP)
+    std::printf("[SKIP] MXFP4 Grouped WMMA TC on HIP: no AMD TC kernel yet (the engine runs the plain grouped kernel)\n");
+#else
     ok &= test_mxfp4_tc_grouped_parity();
+#endif
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
