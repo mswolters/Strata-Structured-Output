@@ -357,6 +357,8 @@ public:
     // prompt (when it shares more than the live one) and parks the live conversation before overwriting it.
     void set_conversation_cache(int64_t mib, int slots, int64_t min_free_mib);
     bool conversation_cache_on() const;
+    int64_t conversation_cache_mib() const;     // the budget in MiB, 0 when off (INFO conversation_cache_mib=)
+    int conversation_cache_slots() const;       // 0 when off (INFO conversation_cache_slots=)
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,

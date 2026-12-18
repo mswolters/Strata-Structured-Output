@@ -233,9 +233,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 #else
     const char* token_mask_info = "";
 #endif
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d%s n_vocab=%d\n",
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d%s n_vocab=%d "
+                "conversation_cache_mib=%lld conversation_cache_slots=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
-                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, token_mask_info, cfg.vocab_size);
+                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, token_mask_info, cfg.vocab_size,
+                (long long)eng.conversation_cache_mib(), eng.conversation_cache_slots());
     std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
 

@@ -1123,6 +1123,9 @@ struct NcEngine::Impl {
     size_t cc_slots = 0;
     uint64_t cc_floor = 0;
     size_t cc_used = 0;
+    size_t cc_evictions = 0;          // parked conversations evicted since the cache was set (the log's evictions=)
+    double cc_restore_ms = 0.0;       // the last restore_parked's time and what it restored, for reuse_prefix's line
+    const char* cc_restore_what = "";
     std::vector<int> dsa_gpu_slot;    // GPU slot of each DSA layer (by dsa_idx)
     ParkedConv cc_incoming;           // the entry being restored, out of `parked` while the live one is parked
 
@@ -4578,6 +4581,7 @@ void NcEngine::set_conversation_cache(int64_t mib, int slots, int64_t min_free_m
     auto& I = *impl_;
     I.parked.clear();
     I.cc_used = 0;
+    I.cc_evictions = 0;
     I.cc_on = false;
     I.cc_floor = (uint64_t)std::max<int64_t>(0, min_free_mib) << 20;
     if (mib <= 0) return;
@@ -4603,6 +4607,8 @@ void NcEngine::set_conversation_cache(int64_t mib, int slots, int64_t min_free_m
 }
 
 bool NcEngine::conversation_cache_on() const { return impl_ && impl_->cc_on; }
+int64_t NcEngine::conversation_cache_mib() const { return conversation_cache_on() ? (int64_t)(impl_->cc_budget >> 20) : 0; }
+int NcEngine::conversation_cache_slots() const { return conversation_cache_on() ? (int)impl_->cc_slots : 0; }
 
 // How many prompt tokens the live state serves without a parked conversation: an exact append, or the longest
 // valid checkpoint of the ring (what reuse_prefix's own path would reuse).
@@ -4627,8 +4633,9 @@ int NcEngine::live_prefix_match(const int* token_ids, int max_match) const {
 bool NcEngine::park_live(std::string& err) {
     auto& I = *impl_;
     const int n = cur_pos_;
+    // the main engine's words (serve's Monitor counts "skip parking (<reason>)" by the reason's text)
     auto skip = [&](const std::string& why) {
-        std::fprintf(stderr, "[nc] conversation cache: %d tokens not parked: %s\n", n, why.c_str());
+        std::fprintf(stderr, "[nc] conversation cache: skip parking (%d tokens: %s)\n", n, why.c_str());
         return true;
     };
     if (n <= 0) return true;
@@ -4665,10 +4672,12 @@ bool NcEngine::park_live(std::string& err) {
     for (const auto& s : e.states) bytes += Impl::state_bytes(cfg_, s);
 
     if (bytes > I.cc_budget)
-        return skip(std::to_string(bytes >> 20) + " MiB do not fit in the cache (" + std::to_string(I.cc_budget >> 20) + " MiB)");
+        return skip("snapshot " + std::to_string(bytes >> 20) + " MiB exceeds available budget of " + std::to_string(I.cc_budget >> 20) + " MiB");
     const int superseded = nc_conv_drop_superseded(I.parked, active_tokens_, I.cc_used);
     int evicted = 0;
-    if (!nc_conv_make_room(I.parked, I.cc_used, I.cc_budget, I.cc_slots, bytes, &evicted)) return skip("no room in the cache");
+    const bool room = nc_conv_make_room(I.parked, I.cc_used, I.cc_budget, I.cc_slots, bytes, &evicted);
+    I.cc_evictions += (size_t)evicted;
+    if (!room) return skip("snapshot " + std::to_string(bytes >> 20) + " MiB exceeds available budget");
     // RAM floor: the snapshot plus --conversation-cache-min-free-mib must be available. The oldest parked
     // conversations leave while that is short, until one leaves without the RAM showing it.
     auto available = [&]() -> std::optional<uint64_t> {
@@ -4681,6 +4690,7 @@ bool NcEngine::park_live(std::string& err) {
         I.cc_used -= gone;
         I.parked.erase(I.parked.begin());
         ++evicted;
+        ++I.cc_evictions;
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
@@ -4690,12 +4700,17 @@ bool NcEngine::park_live(std::string& err) {
         if (!progress) break;
     }
     if (!strata::core::conversation_memory_admit(avail, bytes, I.cc_floor)) {
-        return skip(avail ? std::to_string(*avail >> 20) + " MiB of RAM available, the snapshot (" + std::to_string(bytes >> 20) +
-                                " MiB) plus the floor (" + std::to_string(I.cc_floor >> 20) + " MiB) is more"
-                          : std::string("the available RAM cannot be read"));
+        return skip(avail ? "physical RAM admission; need " + std::to_string(bytes >> 20) + " MiB plus " +
+                                std::to_string(I.cc_floor >> 20) + " MiB floor, " + std::to_string(*avail >> 20) +
+                                " MiB available; evicted " + std::to_string(evicted) + ", " +
+                                std::to_string(I.parked.size()) + " still parked"
+                          : std::string("physical RAM admission; the available RAM cannot be read"));
     }
     e.kv.reset(new (std::nothrow) uint8_t[kv_bytes]);
-    if (!e.kv) return skip("allocation of " + std::to_string(kv_bytes >> 20) + " MiB failed");
+    if (!e.kv) {
+        std::fprintf(stderr, "[nc] conversation cache: allocation failed; skip parking (%d tokens, %zu MiB)\n", n, kv_bytes >> 20);
+        return true;
+    }
     if (!I.copy_gdp_out(cfg_, live) || !I.copy_kv_rows(cfg_, e.kv.get(), e.kv_n, e.mtp_n, e.kv_n, e.mtp_n, true) ||
         !I.sync_all()) {
         err = std::string("conversation cache: park failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -4707,12 +4722,14 @@ bool NcEngine::park_live(std::string& err) {
     I.parked.push_back(std::move(e));
     I.cc_used += bytes;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[nc] conversation cache: parked %d tokens (%.1f MiB) in %.1f ms; parked=%zu, %.1f of %zu MiB",
-                 n, (double)bytes / (1024.0 * 1024.0), ms, I.parked.size(), (double)I.cc_used / (1024.0 * 1024.0),
+    // the main engine's line (parked= bytes= evictions= are what serve's Monitor reads), then nemochonk's MiB view
+    std::fprintf(stderr, "[nc] conversation cache: parked %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu "
+                         "snapshot_bytes=%zu (%.1f of %zu MiB",
+                 n, ms, I.parked.size(), I.cc_used, I.cc_evictions, bytes, (double)I.cc_used / (1024.0 * 1024.0),
                  I.cc_budget >> 20);
     if (superseded > 0) std::fprintf(stderr, ", %d superseded", superseded);
     if (evicted > 0) std::fprintf(stderr, ", %d evicted", evicted);
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, ")\n");
     return true;
 }
 
@@ -4752,9 +4769,9 @@ int NcEngine::restore_parked(const NcConvMatch& m, std::string& err) {
     I.mtp_accept_ema = 0.70;
     I.mtp_eff_depth = opts_.mtp_depth;
     I.mtp_cooldown = 0;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[nc] conversation cache: restored %d tokens (%s) in %.1f ms\n", s.pos,
-                 m.state + 1 == (int)e.states.size() ? "live end" : "checkpoint", ms);
+    // the line is reuse_prefix's, once the entry is back in the cache or out of it (its parked= counts that)
+    I.cc_restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    I.cc_restore_what = m.state + 1 == (int)e.states.size() ? "live end" : "checkpoint";
     return s.pos;
 }
 
@@ -4796,11 +4813,15 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 while (!I.parked.empty() && (I.parked.size() >= I.cc_slots || I.cc_used + b > I.cc_budget)) {
                     I.cc_used -= I.parked.front().bytes;
                     I.parked.erase(I.parked.begin());
+                    ++I.cc_evictions;
                 }
                 I.parked.push_back(std::move(I.cc_incoming));
                 I.cc_used += b;
             }
             I.cc_incoming = Impl::ParkedConv{};
+            if (r >= 0)   // the main engine's line: serve's Monitor reads restored N tokens ... parked= bytes=
+                std::fprintf(stderr, "[nc] conversation cache: restored %d tokens (%s%s) in %.1f ms; parked=%zu bytes=%zu\n",
+                             r, I.cc_restore_what, borrow ? ", stays parked" : "", I.cc_restore_ms, I.parked.size(), I.cc_used);
             return r;
         }
     }
