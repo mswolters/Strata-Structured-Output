@@ -12,6 +12,7 @@
 #include <limits>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <set>
 #include <vector>
