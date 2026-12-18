@@ -4771,7 +4771,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         cur_pos_ += chunk;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-        uint8_t* head_q8 = (chunk == 1 && is_last_chunk && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
+        // The MTP KV fill below runs between this norm and the lm_head and uses d_act_q8 as its own scratch, so with
+        // MTP loaded the lm_head must quantize last_h itself (a stale image gave NaN/garbage logits on every T=1 step).
+        const bool mtp_fill = token_ids && impl_->mtp.loaded;
+        uint8_t* head_q8 = (chunk == 1 && is_last_chunk && !mtp_fill && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
         nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit,
                              gl.d_final_norm_w, gl.d_final_h,
                              chunk, H, R, cfg_.norm_eps, gl.stream, cfg_.is_gguf, head_q8);

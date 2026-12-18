@@ -150,6 +150,8 @@ void print_usage() {
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
+        "  --mtp-check N          Debug: N greedy tokens one at a time, then the same tokens 3 at a time, then with\n"
+        "                         step_mtp_greedy; prints where they differ and the reference top1-top2 logit gap\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
@@ -537,6 +539,7 @@ int main(int argc, char** argv) {
     std::string pp_csv = "512,2048";
     int gen_n = 128;
     int bench_tg = 128;
+    int mtp_check_n = 0;
     int bench_repeats = 1;
     bool explicit_gpu_ids = false;
     int num_gpus_flag = -1;
@@ -619,6 +622,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
+        else if (a == "--mtp-check") mtp_check_n = std::atoi(nx().c_str());
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
@@ -803,6 +807,70 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < std::min<size_t>(24, prompt_ids.size()); ++i) std::fprintf(stderr, " %d", prompt_ids[i]);
     if (prompt_ids.size() > 24) std::fprintf(stderr, " ...");
     std::fprintf(stderr, "\n");
+
+    if (mtp_check_n > 0) {
+        // Debug: greedy decode with T=1 (reference), then the same tokens fed in chunks of 3 (teacher forcing),
+        // then step_mtp_greedy. Greedy MTP must reproduce the reference except at near-ties.
+        const int N = mtp_check_n;
+        auto argmax_margin = [](const std::vector<float>& l, int& best, float& margin) {
+            best = 0; float b1 = -1e30f, b2 = -1e30f;
+            for (int i = 0; i < (int)l.size(); ++i) {
+                if (l[(size_t)i] > b1) { b2 = b1; b1 = l[(size_t)i]; best = i; } else if (l[(size_t)i] > b2) b2 = l[(size_t)i];
+            }
+            margin = b1 - b2;
+        };
+        auto cosv = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double ab = 0, aa = 0, bb = 0;
+            for (size_t i = 0; i < a.size(); ++i) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
+            return ab / std::sqrt(std::max(1e-30, aa * bb));
+        };
+        std::vector<float> lg;
+        std::vector<int> S;                 // S[0] = argmax after prompt, S[i] = argmax after feeding S[i-1]
+        std::vector<float> margins;
+        std::vector<std::vector<float>> ref_logits;
+        eng.reset_state();
+        if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), true, &lg, nullptr, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 1; }
+        { int b; float m; argmax_margin(lg, b, m); S.push_back(b); margins.push_back(m); ref_logits.push_back(lg); }
+        for (int i = 1; i < N; ++i) {
+            if (!eng.forward_tokens(&S.back(), 1, true, &lg, nullptr, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 1; }
+            int b; float m; argmax_margin(lg, b, m); S.push_back(b); margins.push_back(m); ref_logits.push_back(lg);
+        }
+        std::string txt; for (int t : S) txt += tok.decode_token(t, false);
+        std::fprintf(stderr, "[mtp-check] reference (T=1 greedy, %d tok):\n%s\n", N, txt.c_str());
+        // Phase B: teacher forcing in chunks of 3
+        eng.reset_state();
+        if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), true, &lg, nullptr, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 1; }
+        int b_mis = 0, b_tot = 0; double b_cos_min = 1.0;
+        for (int i = 0; i + 3 < N; i += 3) {
+            if (!eng.forward_tokens(S.data() + i, 3, true, &lg, nullptr, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 1; }
+            int b; float m; argmax_margin(lg, b, m);
+            const double c = cosv(lg, ref_logits[(size_t)i + 3]);
+            b_cos_min = std::min(b_cos_min, c); b_tot++;
+            if (b != S[(size_t)i + 3]) { b_mis++; std::fprintf(stderr, "[mtp-check] T=3 mismatch at %d: got %d ref %d (ref margin %.3f, cos %.5f)\n", i + 3, b, S[(size_t)i + 3], margins[(size_t)i + 3], c); }
+        }
+        std::fprintf(stderr, "[mtp-check] T=3 teacher forcing: %d/%d argmax mismatches, min logits cos %.6f\n", b_mis, b_tot, b_cos_min);
+        // Phase C: step_mtp_greedy
+        if (opts.load_mtp) {
+            eng.reset_state();
+            eng.reset_stats();
+            if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), false, nullptr, nullptr, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 1; }
+            std::vector<int> G{S[0]};
+            while ((int)G.size() < N) {
+                std::vector<int> st;
+                if (!eng.step_mtp_greedy(G.back(), opts.mtp_depth, st, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 1; }
+                for (int t : st) G.push_back(t);
+            }
+            int div = -1;
+            for (int i = 0; i < N; ++i) if (G[(size_t)i] != S[(size_t)i]) { div = i; break; }
+            std::string gt; for (int i = 0; i < N; ++i) gt += tok.decode_token(G[(size_t)i], false);
+            std::fprintf(stderr, "[mtp-check] MTP greedy output:\n%s\n", gt.c_str());
+            if (div < 0) std::fprintf(stderr, "[mtp-check] MTP greedy == reference for all %d tokens\n", N);
+            else std::fprintf(stderr, "[mtp-check] MTP greedy diverges at %d (got %d, ref %d, ref top1-top2 margin %.4f)\n", div, G[(size_t)div], S[(size_t)div], margins[(size_t)div]);
+            const auto& stt = eng.stats();
+            std::fprintf(stderr, "[mtp-check] MTP accepted=%llu/%llu\n", (unsigned long long)stt.mtp_accepted, (unsigned long long)stt.mtp_drafted);
+        }
+        return 0;
+    }
 
     std::mt19937_64 rng(seed);
     std::vector<float> logits;

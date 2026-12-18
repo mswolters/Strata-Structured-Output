@@ -2819,6 +2819,61 @@ static bool test_prefill_lend_slots() {
     return ok;
 }
 
+// MTP regression: forward_input_impl's readout norm writes a Q8 image of last_h into d_act_q8 for the lm_head, but the
+// MTP KV fill that runs before the lm_head also uses d_act_q8 as scratch. The lm_head must quantize last_h itself then
+// (A_act_img = nullptr): that has to match a fresh image exactly, while the stale image gives other logits.
+static bool test_lm_head_act_img_after_clobber() {
+    std::mt19937 rng(20261218);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    cublasHandle_t cublas = nullptr;
+    cublasCreate(&cublas);
+    const NcQuantType qt = NcQuantType::Q6_K;
+    const int N = 256, K = 1024;
+    const size_t rb = nc_qtype_row_bytes(qt, K);
+    std::vector<uint8_t> h_w((size_t)N * rb);
+    fill_valid_kquant(qt, h_w.data(), N, K, rng);
+    std::vector<uint16_t> h_a((size_t)K), h_b((size_t)2 * K);
+    for (auto& v : h_a) v = f32_to_bf16(dist(rng));
+    for (auto& v : h_b) v = f32_to_bf16(4.0f * dist(rng));
+    uint8_t *d_w = nullptr, *d_act = nullptr;
+    __nv_bfloat16 *d_a = nullptr, *d_b = nullptr;
+    float* d_c = nullptr;
+    cudaMalloc(&d_w, h_w.size());
+    cudaMalloc(&d_a, (size_t)K * 2);
+    cudaMalloc(&d_b, (size_t)2 * K * 2);
+    cudaMalloc(&d_c, (size_t)N * 4);
+    cudaMalloc(&d_act, 6 * nc_act_img_col_bytes(2 * K));
+    cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_a, h_a.data(), (size_t)K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_b, h_b.data(), (size_t)2 * K * 2, cudaMemcpyHostToDevice);
+    NcLinearWeight lw;
+    lw.qtype = qt; lw.raw = d_w; lw.N = N; lw.K = K;
+    std::vector<float> ref((size_t)N), stale((size_t)N), fixed((size_t)N);
+
+    nc_quant_bf16_to_act_img(d_a, d_act, 1, K, nullptr);                  // readout norm's image of last_h
+    nc_linear_f32(cublas, d_a, lw, d_c, 1, nullptr, nullptr, d_act, d_act);
+    cudaMemcpy(ref.data(), d_c, (size_t)N * 4, cudaMemcpyDeviceToHost);
+    nc_quant_bf16_to_act_img(d_b, d_act, 1, 2 * K, nullptr);              // MTP step reuses the scratch (concat, 2H)
+    nc_linear_f32(cublas, d_a, lw, d_c, 1, nullptr, nullptr, d_act, d_act); // old code: stale image
+    cudaMemcpy(stale.data(), d_c, (size_t)N * 4, cudaMemcpyDeviceToHost);
+    nc_linear_f32(cublas, d_a, lw, d_c, 1, nullptr, nullptr, nullptr, d_act); // fixed code: quantize last_h again
+    cudaMemcpy(fixed.data(), d_c, (size_t)N * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    int n_diff_stale = 0;
+    bool exact = true;
+    for (int i = 0; i < N; ++i) {
+        if (!(stale[(size_t)i] == ref[(size_t)i])) ++n_diff_stale;
+        if (std::memcmp(&fixed[(size_t)i], &ref[(size_t)i], sizeof(float)) != 0) exact = false;
+    }
+    cudaFree(d_w); cudaFree(d_a); cudaFree(d_b); cudaFree(d_c); cudaFree(d_act);
+    cublasDestroy(cublas);
+    const bool ok = exact && n_diff_stale > N / 2;
+    std::printf("[%s] lm_head Q8 image after MTP scratch reuse: self-quantized == fresh image: %s, stale image differs in %d/%d logits\n",
+                ok ? "PASS" : "FAIL", exact ? "yes" : "no", n_diff_stale, N);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2864,6 +2919,7 @@ int main() {
     ok &= test_dsa_kv_stream_parity();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
+    ok &= test_lm_head_act_img_after_clobber();
     ok &= test_tekken_consecutive_turns();
     ok &= test_prefill_stream_stager();
     ok &= test_prefill_lend_slots();
