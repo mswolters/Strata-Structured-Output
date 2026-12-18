@@ -16,6 +16,8 @@ namespace strata::nemochonk {
 // Runtime SM capability query (cached per device): true on sm_80+ (Ampere/Ada/Hopper/Blackwell), false on sm_75 (Turing)
 bool nc_device_has_bf16_tc(int dev_id);
 int  nc_device_sm_version(int dev_id);
+// MXFP4 grouped TC kernels usable: CUDA sm_80+, HIP gfx12 (RDNA4) only
+bool nc_device_has_mxfp4_tc(int dev_id);
 
 // Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])
 inline size_t nc_act_img_dsz(int K) noexcept {

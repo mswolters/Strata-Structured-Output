@@ -35,6 +35,23 @@ bool nc_device_has_bf16_tc(int dev_id) {
     return nc_device_sm_version(dev_id) >= 80;
 }
 
+// MXFP4 grouped expert matrix-core kernels (k_mxfp4_w1/w2_tc_grouped). CUDA: sm_80+ (unchanged). HIP: only RDNA4
+// (gfx12, wave32 v_wmma_f32_16x16x16_bf16); RDNA3 and CDNA have no body for them and keep the plain kernels.
+bool nc_device_has_mxfp4_tc(int dev_id) {
+#if defined(STRATA_USE_HIP)
+    static int cache[32] = {};   // 0 unknown, 1 yes, 2 no
+    if (dev_id >= 0 && dev_id < 32 && cache[dev_id] != 0) return cache[dev_id] == 1;
+    cudaDeviceProp prop{};
+    bool yes = false;
+    if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess)
+        yes = std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
+    if (dev_id >= 0 && dev_id < 32) cache[dev_id] = yes ? 1 : 2;
+    return yes;
+#else
+    return nc_device_sm_version(dev_id) >= 80;
+#endif
+}
+
 static int current_device_sm() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -2916,6 +2933,105 @@ __device__ __forceinline__ uint8_t nc_e2m1_to_e4m3_u8(uint32_t nib) {
 }
 #endif
 
+#if defined(STRATA_USE_HIP) && (defined(__gfx1200__) || defined(__gfx1201__))
+// AMD RDNA4 (gfx12) port of the sm_80 WMMA path: v_wmma_f32_16x16x16_bf16 (wave32). Same block (64 threads = 2 waves,
+// 32 output rows), same 32-k MXFP4 steps; it differs in taking up to 64 tokens a pass (the dequantised weights serve 4
+// token tiles) and in loading the next step from global memory during the WMMAs. Fragment layout (16x16x16, wave32, checked on gfx1201, see qsa_prompt_attn.cu): A lane l holds
+// A[l % 16][(l / 16) * 8 + i], B lane l holds B[(l / 16) * 8 + i][l % 16], C/D lane l holds D[(l / 16) * 8 + i][l % 16].
+// A = activations s_A[token][k], B[k][n] = s_W[wave * 16 + n][k], D[token][n]: every lane reads 8 contiguous bf16.
+#define NC_HIP_MXFP4_WMMA 1
+typedef __bf16 nc_bf16x8_t __attribute__((ext_vector_type(8)));
+typedef float nc_f32x8_t __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ nc_bf16x8_t nc_ld_bf16x8(const __nv_bfloat16* p) {
+    return __builtin_bit_cast(nc_bf16x8_t, *reinterpret_cast<const uint4*>(p));
+}
+__device__ __forceinline__ nc_f32x8_t nc_wmma_bf16(nc_bf16x8_t a, nc_bf16x8_t b, nc_f32x8_t c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+#define NC_HW_LD 40   // 80-byte rows: 16-byte aligned, spreads the 16-byte fragment reads over the LDS banks
+// One thread's share of a 32-k step, read from global memory one step ahead: activation row tid (32 bf16) and 16
+// MXFP4 weights (8 bytes + the E8M0 scale) of weight row tid / 2.
+struct NcHipStage {
+    uint4 a[4];
+    uint2 w;
+    uint8_t sc;
+};
+__device__ __forceinline__ void nc_hip_stage_load(NcHipStage& st, const __nv_bfloat16* arow, bool a_on,
+                                                  const uint8_t* wrow, const uint8_t* srow, bool w_on, int blk) {
+    if (a_on) {
+        const uint4* src = reinterpret_cast<const uint4*>(arow + blk * 32);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) st.a[q] = __ldg(src + q);
+    }
+    if (w_on) {
+        st.w = *reinterpret_cast<const uint2*>(wrow + blk * 16);
+        st.sc = __ldg(srow + blk);
+    }
+}
+// c[tt] (tt < n_tiles <= 4) += A[tt * 16 .. +16][k] . W[row0 + wave * 16 .. +16][k] over the whole k_dim. Thread tid
+// stages activation row tid (arow, nullptr = zero row); each MXFP4 weight block is dequantised once for all tiles.
+__device__ __forceinline__ void nc_hip_mxfp4_tc_accum(nc_f32x8_t (&c)[4], int n_tiles, const __nv_bfloat16* arow,
+                                                      const uint8_t* packed, const uint8_t* scale, int row0,
+                                                      int n_rows, int k_dim, __nv_bfloat16 (*s_A)[NC_HW_LD],
+                                                      __nv_bfloat16 (*s_W)[NC_HW_LD], int tid) {
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int fr = lane & 15;           // fragment row (A: token, B: output row)
+    const int fk = (lane >> 4) * 8;     // fragment k offset
+    const int n_blocks = k_dim >> 5;
+    const int rr = tid >> 1;            // weight row this thread dequantises
+    const int half = tid & 1;           // its 16 weights of the 32-k block
+    const bool a_st = tid < n_tiles * 16;   // stages an activation row (zero past the group's tokens)
+    const bool a_on = a_st && arow != nullptr;
+    const bool w_on = row0 + rr < n_rows;
+    const uint8_t* wrow = packed + (int64_t)(w_on ? row0 + rr : 0) * (k_dim >> 1) + half * 8;
+    const uint8_t* srow = scale + (int64_t)(w_on ? row0 + rr : 0) * n_blocks;
+    NcHipStage st;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) st.a[q] = make_uint4(0, 0, 0, 0);
+    st.w = make_uint2(0, 0);
+    st.sc = 0;
+    nc_hip_stage_load(st, arow, a_on, wrow, srow, w_on, 0);
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        if (a_st) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) *reinterpret_cast<uint4*>(&s_A[tid][q * 8]) = st.a[q];
+        }
+        {
+            const float sc_half = w_on ? 0.5f * d_e8m0_to_f32(st.sc) : 0.0f;
+            const uint32_t ww[2] = {st.w.x, st.w.y};
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const uint32_t p = ww[u];
+                uint32_t o[4];
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const __nv_bfloat16 lo = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 8)) * sc_half);
+                    const __nv_bfloat16 hi = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 8 + 4)) * sc_half);
+                    uint16_t l16, h16;
+                    memcpy(&l16, &lo, 2);
+                    memcpy(&h16, &hi, 2);
+                    o[b] = (uint32_t)l16 | ((uint32_t)h16 << 16);
+                }
+                *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + u * 8]) = make_uint4(o[0], o[1], o[2], o[3]);
+            }
+        }
+        __syncthreads();
+        if (blk + 1 < n_blocks) nc_hip_stage_load(st, arow, a_on, wrow, srow, w_on, blk + 1);   // in flight during the WMMAs
+        const nc_bf16x8_t b0 = nc_ld_bf16x8(&s_W[wid * 16 + fr][fk]);
+        const nc_bf16x8_t b1 = nc_ld_bf16x8(&s_W[wid * 16 + fr][16 + fk]);
+        #pragma unroll
+        for (int tt = 0; tt < 4; ++tt) {
+            if (tt < n_tiles) {
+                c[tt] = nc_wmma_bf16(nc_ld_bf16x8(&s_A[tt * 16 + fr][fk]), b0, c[tt]);
+                c[tt] = nc_wmma_bf16(nc_ld_bf16x8(&s_A[tt * 16 + fr][16 + fk]), b1, c[tt]);
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 // Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80..sm_90 WMMA BF16)
 __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
@@ -3121,6 +3237,39 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             }
         }
         __syncthreads();
+    }
+#elif defined(NC_HIP_MXFP4_WMMA)
+    // Up to 64 tokens a pass (4 16-token tiles per wave), so a 64-token group dequantises its weights once, not 4 times.
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0 = blockIdx.x * 32;
+    const int tid  = threadIdx.x;       // 0..63
+    const int lane = tid & 31;
+    const int cnt  = grp.count;
+    if (row0 >= inter_dim || cnt <= 0) return;
+
+    __shared__ __attribute__((aligned(16))) __nv_bfloat16 s_A[64][NC_HW_LD];
+    __shared__ __attribute__((aligned(16))) __nv_bfloat16 s_W[32][NC_HW_LD];
+
+    const int col = row0 + (tid >> 5) * 16 + (lane & 15);
+    for (int t0 = 0; t0 < cnt; t0 += 64) {
+        const int tc = (cnt - t0 < 64) ? (cnt - t0) : 64;
+        const int n_tiles = (tc + 15) >> 4;
+        const __nv_bfloat16* arow = (tid < tc)
+            ? latent_in + (int64_t)group_tok_ids[grp.tok_offset + t0 + tid] * latent_dim : nullptr;
+        nc_f32x8_t c[4] = {};
+        nc_hip_mxfp4_tc_accum(c, n_tiles, arow, grp.w1_packed, grp.w1_scale, row0, inter_dim, latent_dim, s_A, s_W, tid);
+        if (col < inter_dim) {
+            #pragma unroll
+            for (int tt = 0; tt < 4; ++tt) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = tt * 16 + (lane >> 4) * 8 + i;
+                    if (r < tc)
+                        inter_out[(int64_t)(grp.tok_offset + t0 + r) * inter_dim + col] =
+                            nc_f32_to_bf16_dev(d_clamped_relu2(c[tt][i], clamp_scale, inv_clamp));
+                }
+            }
+        }
     }
 #else
     (void)latent_in; (void)groups; (void)group_tok_ids; (void)inter_out;
@@ -3339,6 +3488,43 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
         }
         __syncthreads();
     }
+#elif defined(NC_HIP_MXFP4_WMMA)
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0 = blockIdx.x * 32;
+    const int tid  = threadIdx.x;       // 0..63
+    const int lane = tid & 31;
+    const int cnt  = grp.count;
+    if (row0 >= latent_dim || cnt <= 0) return;
+
+    __shared__ int32_t s_toks[64];
+    __shared__ float s_wts[64];
+    __shared__ __attribute__((aligned(16))) __nv_bfloat16 s_A[64][NC_HW_LD];
+    __shared__ __attribute__((aligned(16))) __nv_bfloat16 s_W[32][NC_HW_LD];
+
+    const int col = row0 + (tid >> 5) * 16 + (lane & 15);
+    for (int t0 = 0; t0 < cnt; t0 += 64) {
+        const int tc = (cnt - t0 < 64) ? (cnt - t0) : 64;
+        const int n_tiles = (tc + 15) >> 4;
+        if (tid < tc) {
+            s_toks[tid] = group_tok_ids[grp.tok_offset + t0 + tid];
+            s_wts[tid]  = group_weights[grp.tok_offset + t0 + tid];
+        }
+        const __nv_bfloat16* arow = (tid < tc) ? inter_in + (int64_t)(grp.tok_offset + t0 + tid) * inter_dim : nullptr;
+        nc_f32x8_t c[4] = {};
+        nc_hip_mxfp4_tc_accum(c, n_tiles, arow, grp.w2_packed, grp.w2_scale, row0, latent_dim, inter_dim, s_A, s_W, tid);
+        if (col < latent_dim) {
+            #pragma unroll
+            for (int tt = 0; tt < 4; ++tt) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = tt * 16 + (lane >> 4) * 8 + i;
+                    if (r < tc)
+                        atomicAdd(&latent_accum[(int64_t)s_toks[r] * latent_dim + col], s_wts[r] * c[tt][i]);
+                }
+            }
+        }
+        __syncthreads();   // s_toks / s_wts are rewritten by the next 64-token pass
+    }
 #else
     (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
     (void)latent_accum; (void)latent_dim; (void)inter_dim;
@@ -3354,7 +3540,11 @@ void nc_mxfp4_experts_gpu_grouped(
     bool use_tc) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
-    use_tc = false;   // the TC kernels' bodies are CUDA-only (empty on HIP); AMD runs the plain grouped kernels
+    if (use_tc) {   // the TC kernels have a body on gfx12 only; other AMD archs run the plain grouped kernels
+        int dev = 0;
+        cudaGetDevice(&dev);
+        use_tc = nc_device_has_mxfp4_tc(dev);
+    }
 #endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);

@@ -201,6 +201,26 @@ layers took about 2.9 s, the experts 2.6 to 2.9 s, the shared expert 0.6 s and D
 about 1 GB went over it per layer, hidden behind that compute. On AMD the experts run on the plain kernel (groups of
 at most 8 tokens). Faster expert kernels on AMD would speed this up with no other change.
 
+### 5. AMD RDNA4 (gfx12): matrix-core expert kernels for prompt reading
+
+On RX 9000 cards (gfx1200, gfx1201), the GPU experts read the prompt with RDNA4 matrix cores (`v_wmma_f32_16x16x16_bf16`),
+like the WMMA path on CUDA sm_80+. Up to 64 tokens of one expert go through one kernel, and each weight block is
+unpacked once for all of them. Other AMD cards (RDNA3, CDNA) keep the plain kernels and groups of at most 8 tokens.
+CUDA is unchanged.
+
+Measured on an RX 9070 XT 16 GB (HIP, gfx1201), ROCm 7.17, 62 GB RAM, `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`:
+
+| Test | Plain kernels | Matrix cores |
+| --- | --- | --- |
+| `nc_unit_test`, 64 experts x 32 tokens, latent 3072, inter 1024 | 7.906 ms | 1.828 ms (4.3x) |
+| GPU expert kernel time, 2,048-token prompt, `--chunk 1024` (all 56 calls) | 1414 ms | 221 ms |
+
+Results match the plain kernels (`cos = 1.0000000` in `nc_unit_test`, also with 1 to 64 tokens per expert and the
+model's sizes). Prompt reading speed did not change on this card: with about 84% of the experts in RAM, the CPU
+experts set the pace, not the GPU kernels. Four alternating runs of each build (`--bench --pp 2048,4096 --tg 16
+--ctx 16384 --chunk 1024 --repeats 2`, `--vram-reserve-gb 3`) gave a mean of 281 against 285 tok/s at 2,048 tokens
+and 267 against 267 tok/s at 4,096 tokens (plain against matrix cores); the runs vary by about 10%.
+
 ---
 
 ## Verification & Quality Gates

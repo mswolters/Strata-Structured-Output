@@ -264,6 +264,7 @@ struct GpuCtx {
     int dev_id = 0;
     int sm_version = 80;
     bool has_bf16_tc = true;
+    bool mxfp4_tc = true;                          // MXFP4 grouped TC kernels (CUDA sm_80+, HIP gfx12)
     std::string dev_name;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
@@ -464,6 +465,7 @@ struct PeerCtx {
     static constexpr int TASK_PKT_RING = 32;
     int dev_id = -1;
     int sm_version = 80;
+    bool mxfp4_tc = true;
     std::string dev_name;
     cudaStream_t stream = nullptr;
     cudaEvent_t done_ev = nullptr;
@@ -2511,15 +2513,11 @@ struct NcEngine::Impl {
                 }
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
-#if defined(STRATA_USE_HIP)
-            const bool mxfp4_tc_shape = false;   // no MXFP4 TC kernels on HIP: keep groups within the plain kernel's 8-token limit
-#else
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
-#endif
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && g.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && peer.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && g.mxfp4_tc && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && peer.mxfp4_tc && mxfp4_tc_shape) ? 64 : base_gpu_g;
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
             for (int e = 0; e < E; ++e) {
@@ -2747,7 +2745,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && peer.mxfp4_tc && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -2808,7 +2806,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, g.d_groups + pb.grp_start, pb.n_groups,
                     g.d_task_tok + pb.task_start, g.d_task_wt + pb.task_start, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && g.mxfp4_tc && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         };
 
@@ -3190,6 +3188,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         g.dev_name = prop.name;
         g.sm_version = nc_device_sm_version(g.dev_id);
         g.has_bf16_tc = nc_device_has_bf16_tc(g.dev_id);
+        g.mxfp4_tc = nc_device_has_mxfp4_tc(g.dev_id);
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
         free_vram[(size_t)i] = fb;
@@ -3716,6 +3715,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaGetDeviceProperties(&prop, p.dev_id));
         p.dev_name = prop.name;
         p.sm_version = prop.major * 10 + prop.minor;
+        p.mxfp4_tc = nc_device_has_mxfp4_tc(p.dev_id);
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.done_ev, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_h2d_groups, cudaEventDisableTiming));

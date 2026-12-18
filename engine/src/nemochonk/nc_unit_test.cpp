@@ -1775,6 +1775,109 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+// Grouped TC kernels vs the plain grouped kernels (groups cut into <= 8-token pieces) at edge shapes: group sizes that
+// are not a multiple of 16 (1, 7, 15, 17, 33, 63, 64), the model's expert sizes (latent 768, inter 4096), many groups
+// with their own weights and tokens shared by several groups (atomic accumulation).
+static bool test_mxfp4_tc_grouped_edges() {
+    struct Shape { int L, I, n_groups; bool rand_counts; };
+    const Shape shapes[] = {{768, 4096, 7, false}, {768, 4096, 48, true}, {256, 96, 9, true}};
+    const int fixed_counts[] = {1, 7, 15, 17, 33, 63, 64};
+    const float clamp_s = 16.0f;
+    bool all_ok = true;
+    for (const Shape& sh : shapes) {
+        const int L = sh.L, I = sh.I, G = sh.n_groups;
+        std::mt19937 rng(9100 + L + I + G);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<int> counts((size_t)G);
+        int tot = 0;
+        for (int g = 0; g < G; ++g) {
+            counts[(size_t)g] = sh.rand_counts ? (int)(1 + rng() % 64) : fixed_counts[g % 7];
+            tot += counts[(size_t)g];
+        }
+        const int n_tok = 96;   // distinct token rows; groups share them
+        const int n_w = 4;      // distinct expert weight sets
+        const size_t w1p_sz = (size_t)I * L / 2, w1s_sz = (size_t)I * L / 32;
+        const size_t w2p_sz = (size_t)L * I / 2, w2s_sz = (size_t)L * I / 32;
+        std::vector<uint8_t> h_w((w1p_sz + w1s_sz + w2p_sz + w2s_sz) * n_w);
+        uint8_t* hp = h_w.data();
+        for (int w = 0; w < n_w; ++w) {
+            for (size_t i = 0; i < w1p_sz; ++i) *hp++ = (uint8_t)(rng() & 0xFF);
+            for (size_t i = 0; i < w1s_sz; ++i) *hp++ = (uint8_t)(122 + rng() % 6);
+            for (size_t i = 0; i < w2p_sz; ++i) *hp++ = (uint8_t)(rng() & 0xFF);
+            for (size_t i = 0; i < w2s_sz; ++i) *hp++ = (uint8_t)(122 + rng() % 6);
+        }
+        std::vector<uint16_t> h_lat((size_t)n_tok * L);
+        for (auto& v : h_lat) v = f32_to_bf16(dist(rng));
+        std::vector<int32_t> h_toks((size_t)tot);
+        std::vector<float> h_wts((size_t)tot);
+        for (int i = 0; i < tot; ++i) {
+            h_toks[(size_t)i] = (int32_t)(rng() % n_tok);
+            h_wts[(size_t)i] = 0.05f + 0.9f * (float)(rng() % 1000) / 1000.0f;
+        }
+        uint8_t* d_w = nullptr;
+        __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+        float *d_acc_ref = nullptr, *d_acc_tc = nullptr, *d_wts = nullptr;
+        int32_t* d_toks = nullptr;
+        cudaMalloc(&d_w, h_w.size());
+        cudaMalloc(&d_lat, h_lat.size() * 2);
+        cudaMalloc(&d_inter, (size_t)tot * I * 2);
+        cudaMalloc(&d_acc_ref, (size_t)n_tok * L * 4);
+        cudaMalloc(&d_acc_tc, (size_t)n_tok * L * 4);
+        cudaMalloc(&d_toks, (size_t)tot * 4);
+        cudaMalloc(&d_wts, (size_t)tot * 4);
+        cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_toks, h_toks.data(), (size_t)tot * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wts, h_wts.data(), (size_t)tot * 4, cudaMemcpyHostToDevice);
+        std::vector<GpuExpertGroup> v_tc, v_ref;
+        int off = 0;
+        for (int g = 0; g < G; ++g) {
+            const uint8_t* base = d_w + (size_t)(g % n_w) * (w1p_sz + w1s_sz + w2p_sz + w2s_sz);
+            const uint8_t* w1p = base;
+            const uint8_t* w1s = w1p + w1p_sz;
+            const uint8_t* w2p = w1s + w1s_sz;
+            const uint8_t* w2s = w2p + w2p_sz;
+            v_tc.push_back(GpuExpertGroup{w1p, w1s, w2p, w2s, off, counts[(size_t)g]});
+            for (int o = 0; o < counts[(size_t)g]; o += 8)
+                v_ref.push_back(GpuExpertGroup{w1p, w1s, w2p, w2s, off + o, std::min(8, counts[(size_t)g] - o)});
+            off += counts[(size_t)g];
+        }
+        GpuExpertGroup *d_g_tc = nullptr, *d_g_ref = nullptr;
+        cudaMalloc(&d_g_tc, v_tc.size() * sizeof(GpuExpertGroup));
+        cudaMalloc(&d_g_ref, v_ref.size() * sizeof(GpuExpertGroup));
+        cudaMemcpy(d_g_tc, v_tc.data(), v_tc.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_g_ref, v_ref.data(), v_ref.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        cudaMemset(d_acc_ref, 0, (size_t)n_tok * L * 4);
+        cudaMemset(d_acc_tc, 0, (size_t)n_tok * L * 4);
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_g_ref, (int)v_ref.size(), d_toks, d_wts, d_inter, d_acc_ref, L, I, clamp_s, nullptr, false);
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_g_tc, (int)v_tc.size(), d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
+        const cudaError_t e = cudaDeviceSynchronize();
+        std::vector<float> ref((size_t)n_tok * L), tc((size_t)n_tok * L);
+        cudaMemcpy(ref.data(), d_acc_ref, ref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(tc.data(), d_acc_tc, tc.size() * 4, cudaMemcpyDeviceToHost);
+        double dot = 0, na = 0, nb = 0, worst_row = 1.0;
+        bool finite = true;
+        for (int t = 0; t < n_tok; ++t) {
+            double rd = 0, ra = 0, rb = 0;
+            for (int j = 0; j < L; ++j) {
+                const double a = ref[(size_t)t * L + j], b = tc[(size_t)t * L + j];
+                if (!std::isfinite(b)) finite = false;
+                rd += a * b; ra += a * a; rb += b * b;
+            }
+            dot += rd; na += ra; nb += rb;
+            if (ra > 0 || rb > 0) worst_row = std::min(worst_row, rd / (std::sqrt(ra * rb) + 1e-30));
+        }
+        const double cos_sim = dot / (std::sqrt(na * nb) + 1e-30);
+        const bool ok = e == cudaSuccess && finite && cos_sim > 0.9999 && worst_row > 0.999;
+        std::printf("[%s] MXFP4 Grouped TC edges (L=%d, I=%d, %d groups, %d rows): cos=%.7f worst-token cos=%.7f%s\n",
+                    ok ? "PASS" : "FAIL", L, I, G, tot, cos_sim, worst_row, e == cudaSuccess ? "" : " (CUDA error)");
+        all_ok &= ok;
+        cudaFree(d_w); cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
+        cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_g_tc); cudaFree(d_g_ref);
+    }
+    return all_ok;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
     std::vector<uint16_t> out;
@@ -2594,11 +2697,16 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
-#if defined(STRATA_USE_HIP)
-    std::printf("[SKIP] MXFP4 Grouped WMMA TC on HIP: no AMD TC kernel yet (the engine runs the plain grouped kernel)\n");
-#else
-    ok &= test_mxfp4_tc_grouped_parity();
-#endif
+{
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (nc_device_has_mxfp4_tc(dev)) {
+        ok &= test_mxfp4_tc_grouped_parity();
+        ok &= test_mxfp4_tc_grouped_edges();
+    } else {
+        std::printf("[SKIP] MXFP4 Grouped WMMA TC: no TC kernel for this device (CUDA < sm_80, or AMD other than gfx12)\n");
+    }
+    }
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
