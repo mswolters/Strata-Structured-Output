@@ -151,6 +151,56 @@ The first run without streaming was slower while the model files were still bein
 speed matched the run without streaming (55.4% and 40.8 tok/s against 54.7% and 41.5 tok/s).
 Prompts longer than 8K have not been timed with streaming yet.
 
+### 4. Prompt reading: experts over PCIe (`--prefill-stream`)
+
+Most experts do not fit in VRAM. Before, every expert that was not in VRAM was computed on the CPU, also while
+reading a prompt, and the CPU was the slowest part. Now a prompt chunk works like Strata's main engine: it sends
+the experts the chunk needs from RAM to the GPU over PCIe and computes them there. One upload serves every token of
+the chunk that uses that expert, so bigger chunks upload less per token. The uploads run while the GPU computes the
+attention and the experts already in VRAM. The CPU still takes the experts that only a few tokens use, when it can
+finish them before the GPU finishes the rest (`--prefill-cpu-share`). Decode does not change.
+
+- On by default. `--prefill-stream 0` gives the old path.
+- The default chunk with streaming is 2048 tokens (1024 on a card with less than 8 GiB free). `--chunk` still sets it.
+- Chunks of 256 tokens or more upload (`--prefill-stream-min`). Shorter ones use the CPU as before.
+- The uploads use 48 VRAM slots (153 MiB), taken from the expert cache (`--prefill-stream-slots`).
+- The experts in RAM are page-locked at load so that uploads run at full PCIe speed. This took about 2 s for 44.6 GiB.
+
+The load log and each request show what was uploaded:
+
+```
+[nc] prompt experts: 48 staging slots (153 MiB) from chunks of 256 tokens; 44.62 GiB of RAM experts page-locked in 1.88s
+[nc-http] prompt experts: ... uploads (... MiB over PCIe), ... token-expert pairs on the GPU, ... on the CPU
+```
+
+Measured on an RX 9070 XT 16 GB (HIP, gfx1201, PCIe 4.0), Ryzen 7 5800X3D, 62 GB RAM,
+`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`, `--vram-reserve-gb 3`. All runs on the same day, one run each:
+`--bench --pp 8192 --tg 64 --ctx 40000`:
+
+| Path | Chunk | Prefill 8K (tok/s) | Decode (tok/s) | VRAM experts |
+| --- | --- | --- | --- | --- |
+| CPU (`--prefill-stream 0`) | 256 | 278.2 | 44.3 | 85/512 per layer |
+| PCIe | 256 | 471.8 | 45.3 | 83/512 |
+| PCIe | 1024 | 521.6 | 45.1 | 80/512 |
+| PCIe | 2048 (default) | 589.6 | 44.7 | 76/512 |
+| PCIe | 4096 | 567.1 | 43.4 | 67/512 |
+
+With the defaults: `--pp 16384 --tg 64 --ctx 20000` read the prompt at 481.9 tok/s and decoded at 44.6 tok/s.
+A 13,682-token chat request over HTTP (`--port`, `--ctx 48000`) read the prompt at 585 tok/s (first token after
+23.4 s) and decoded at 46.3 tok/s. The answer was correct. `--kv-resident 1024` (`--pp 8192`: 571.8 tok/s) and MTP
+(`--pp 4096`: 526.3 tok/s, 53% acceptance) also ran with it. These two runs had no same-day run without streaming
+to compare against.
+
+Quality: the engine is not bit-exact run to run (float atomics), so the old and new paths were compared against
+that noise, on a 3,659-token prompt (`--chunk 2048 --overlap 0 --promote 0 --expert-profile off --dump-taps`). Two
+runs of the old path: cosine 0.99759 on the final hidden states, 0.99951 on the logits. Old against new:
+0.99754 and 0.99905 (0.99756 and 0.99879 against the second old run). The top token was the same in all runs.
+
+What limits it now (`NC_PF_PROFILE=1` prints GPU time per part of each chunk): in a 4096-token chunk, the GDP
+layers took about 2.9 s, the experts 2.6 to 2.9 s, the shared expert 0.6 s and DSA 0.45 s. PCIe was not the limit:
+about 1 GB went over it per layer, hidden behind that compute. On AMD the experts run on the plain kernel (groups of
+at most 8 tokens). Faster expert kernels on AMD would speed this up with no other change.
+
 ---
 
 ## Verification & Quality Gates

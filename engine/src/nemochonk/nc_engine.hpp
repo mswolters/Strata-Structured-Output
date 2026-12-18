@@ -47,6 +47,12 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     int kv_resident = 0;                // --kv-resident N: >0 streams DSA K/V from pinned RAM, N newest tokens per
                                         // DSA layer stay in VRAM (0 = off: the whole context in VRAM)
+    int prefill_stream = 1;             // --prefill-stream 0|1: prompt chunks upload the experts that are not in VRAM over
+                                        // PCIe and compute them on the GPU (1), or compute them on the CPU (0, as before)
+    int prefill_stream_min = 0;         // --prefill-stream-min N: smallest chunk (tokens) that streams (0 = auto)
+    int prefill_stream_slots = 0;       // --prefill-stream-slots N: VRAM staging slots, one expert each (0 = auto)
+    int prefill_cpu_share = -1;         // --prefill-cpu-share 0|1: the CPU computes the experts with the fewest tokens
+                                        // of a streamed chunk beside the GPU (-1 = auto)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -69,6 +75,10 @@ struct NcStats {
     uint64_t kv_stream_vram_rows = 0;   // --kv-resident: K+V rows the attention read from the VRAM window
     uint64_t kv_stream_host_rows = 0;   // ... and from the copy in RAM (over PCIe)
     uint64_t kv_stream_host_bytes = 0;  // bytes read from RAM (K and V)
+    uint64_t pf_stream_uploads = 0;     // --prefill-stream: experts uploaded to the staging slots
+    uint64_t pf_stream_bytes = 0;       // ... their bytes
+    uint64_t pf_stream_tasks = 0;       // token-expert pairs computed on the GPU from the staging slots
+    uint64_t pf_cpu_tasks = 0;          // token-expert pairs of streamed chunks left to the CPU (the CPU share)
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
@@ -76,6 +86,7 @@ struct NcStats {
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
         kv_stream_vram_rows = kv_stream_host_rows = kv_stream_host_bytes = 0;
+        pf_stream_uploads = pf_stream_bytes = pf_stream_tasks = pf_cpu_tasks = 0;
     }
 };
 
@@ -338,6 +349,142 @@ inline void nc_print_kv_stream_line(const NcStats& st, const char* prefix) {
     std::fprintf(stderr, "%s KV streaming: %.2f%% of %llu row reads hit VRAM, %.1f MiB read from RAM\n",
                  prefix, 100.0 * (double)st.kv_stream_vram_rows / (double)n, (unsigned long long)n,
                  (double)st.kv_stream_host_bytes / (1024.0 * 1024.0));
+}
+
+// One line: what the prompt path uploaded (--prefill-stream).
+inline void nc_print_pf_stream_line(const NcStats& st, const char* prefix) {
+    if (st.pf_stream_uploads == 0) return;
+    std::fprintf(stderr, "%s prompt experts: %llu uploads (%.1f MiB over PCIe), %llu token-expert pairs on the GPU, %llu on the CPU\n",
+                 prefix, (unsigned long long)st.pf_stream_uploads, (double)st.pf_stream_bytes / (1024.0 * 1024.0),
+                 (unsigned long long)st.pf_stream_tasks, (unsigned long long)st.pf_cpu_tasks);
+}
+
+// --prefill-cpu-share: of the experts a streamed chunk uploads (`counts`: tokens per expert), pick those the CPU
+// computes instead. The CPU's time grows with tokens, the upload's with experts: take the experts with the fewest
+// tokens while the CPU's estimated time stays below the GPU's for the rest. `cpu_us_per_task` is the CPU's cost of
+// one token-expert pair, `gpu_us_per_expert` the upload (and compute) of one expert. Returns a mask over `counts`.
+inline std::vector<bool> nc_pick_cpu_share(const std::vector<int>& counts, double cpu_us_per_task,
+                                           double gpu_us_per_expert) {
+    const size_t n = counts.size();
+    std::vector<bool> to_cpu(n, false);
+    if (n == 0 || cpu_us_per_task <= 0.0 || gpu_us_per_expert <= 0.0) return to_cpu;
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return counts[a] < counts[b]; });
+    double cpu_us = 0.0;
+    size_t gpu_left = n;
+    for (size_t idx : order) {
+        const double next_cpu = cpu_us + cpu_us_per_task * (double)counts[idx];
+        const double next_gpu = gpu_us_per_expert * (double)(gpu_left - 1);
+        if (next_cpu > next_gpu) break;
+        cpu_us = next_cpu;
+        to_cpu[idx] = true;
+        --gpu_left;
+    }
+    return to_cpu;
+}
+
+// --prefill-stream: VRAM staging slots for the experts a prompt chunk uploads. NBUF buffers of buf_slots slots;
+// consecutive batches take the buffers in turn. A batch's upload (copy stream) waits until the kernels that read
+// its buffer last are done (done_ev); its kernels (compute stream) wait for the upload (up_ev). Everything is
+// queued without a host wait: order the calls upload(b), compute(b) ... and upload(b + NBUF) after compute(b).
+struct NcPfBatch {
+    int grp_start = 0, n_groups = 0;   // groups [grp_start, +n_groups) of the chunk's group table
+    int task_start = 0, n_tasks = 0;   // their tokens; each group's tok_offset is relative to task_start
+    int exp_start = 0, n_exp = 0;      // experts [exp_start, +n_exp) of the upload list, slot i = expert i
+    int buf = 0;
+};
+
+struct NcPrefillStager {
+    static constexpr int NBUF = 3;
+    uint8_t*    d_ring = nullptr;
+    size_t      slot_bytes = 0;
+    int         buf_slots = 0;
+    int         cur = 0;
+    cudaEvent_t up_ev[NBUF] = {};
+    cudaEvent_t done_ev[NBUF] = {};
+
+    bool ready() const { return d_ring != nullptr && buf_slots > 0; }
+    uint8_t* slot(int buf, int i) const { return d_ring + ((size_t)buf * (size_t)buf_slots + (size_t)i) * slot_bytes; }
+
+    // `d_ring` holds NBUF * buf_slots * slot_bytes bytes (the caller owns it).
+    bool init(uint8_t* ring, size_t slot_b, int slots_per_buf) {
+        d_ring = ring; slot_bytes = slot_b; buf_slots = slots_per_buf; cur = 0;
+        for (int i = 0; i < NBUF; ++i) {
+            if (cudaEventCreateWithFlags(&up_ev[i], cudaEventDisableTiming) != cudaSuccess) return false;
+            if (cudaEventCreateWithFlags(&done_ev[i], cudaEventDisableTiming) != cudaSuccess) return false;
+            cudaEventRecord(up_ev[i], 0);     // recorded once, so a first wait never depends on an unrecorded event
+            cudaEventRecord(done_ev[i], 0);
+        }
+        return true;
+    }
+    void destroy() {
+        for (int i = 0; i < NBUF; ++i) {
+            if (up_ev[i])   { cudaEventDestroy(up_ev[i]); up_ev[i] = nullptr; }
+            if (done_ev[i]) { cudaEventDestroy(done_ev[i]); done_ev[i] = nullptr; }
+        }
+        d_ring = nullptr; slot_bytes = 0; buf_slots = 0; cur = 0;
+    }
+
+    // Add expert `e` to the open batch (or open one) and return its slot. `grp_cnt` / `tok_off` are the
+    // group table's and task list's current ends (where this expert's groups will go).
+    uint8_t* add_expert(std::vector<NcPfBatch>& batches, std::vector<int>& up, int e, int grp_cnt, int tok_off,
+                        bool force_new = false) {
+        if (batches.empty() || batches.back().n_exp >= buf_slots || force_new) {
+            NcPfBatch nb;
+            nb.grp_start = grp_cnt; nb.task_start = tok_off;
+            nb.exp_start = (int)up.size(); nb.buf = cur;
+            cur = (cur + 1) % NBUF;
+            batches.push_back(nb);
+        }
+        NcPfBatch& b = batches.back();
+        up.push_back(e);
+        return slot(b.buf, b.n_exp++);
+    }
+
+    // Queue batch `b`'s upload on `copy`: `src(e)` is expert e's host bytes (`nbytes`, laid out as a slot).
+    template <typename SrcFn>
+    void upload(cudaStream_t copy, const NcPfBatch& b, const std::vector<int>& up, size_t nbytes, SrcFn src) {
+        cudaStreamWaitEvent(copy, done_ev[b.buf], 0);
+        for (int i = 0; i < b.n_exp; ++i) {
+            cudaMemcpyAsync(slot(b.buf, i), src(up[(size_t)(b.exp_start + i)]), nbytes, cudaMemcpyHostToDevice, copy);
+        }
+        cudaEventRecord(up_ev[b.buf], copy);
+    }
+    void wait_upload(cudaStream_t s, const NcPfBatch& b) const { cudaStreamWaitEvent(s, up_ev[b.buf], 0); }
+    void mark_done(cudaStream_t s, const NcPfBatch& b) const { cudaEventRecord(done_ev[b.buf], s); }
+};
+
+// Split the resident groups [0, n_groups) (tasks [0, n_tasks), absolute tok_offset) into contiguous pieces of about
+// equal tasks: at least `min_pieces` pieces (one per uploaded batch, to run between them) and none above `cap` tasks.
+// Rewrites each group's tok_offset relative to its piece's task_start. One piece covering everything leaves the
+// groups as they were. A group never holds more than `cap` tasks.
+template <typename Group>
+inline void nc_split_group_pieces(Group* groups, int n_groups, int n_tasks, int min_pieces, int cap,
+                                  std::vector<NcPfBatch>& pieces) {
+    pieces.clear();
+    if (n_groups <= 0 || n_tasks <= 0) return;
+    int want = std::max(1, min_pieces);
+    if (cap > 0) want = std::max(want, (n_tasks + cap - 1) / cap);
+    want = std::min(want, n_groups);
+    const int target = (n_tasks + want - 1) / want;
+    NcPfBatch cur;
+    for (int gi = 0; gi < n_groups; ++gi) {
+        const int c = groups[gi].count;
+        const bool over_cap = cap > 0 && cur.n_tasks + c > cap;
+        const bool over_target = cur.n_tasks + c > target && (int)pieces.size() + 1 < want;
+        if (cur.n_groups > 0 && (over_cap || over_target)) {
+            pieces.push_back(cur);
+            cur = NcPfBatch{};
+            cur.grp_start = gi;
+            cur.task_start = groups[gi].tok_offset;
+        }
+        if (cur.n_groups == 0) { cur.grp_start = gi; cur.task_start = groups[gi].tok_offset; }
+        groups[gi].tok_offset -= cur.task_start;
+        cur.n_groups++;
+        cur.n_tasks += c;
+    }
+    pieces.push_back(cur);
 }
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.

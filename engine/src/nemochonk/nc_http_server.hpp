@@ -1271,6 +1271,7 @@ inline int run_openai_http_server(NcEngine& eng,
             eng.sync_kv_stream_stats();
             nc_print_kv_stream_line(eng.stats(), "[nc-http]");
         }
+        nc_print_pf_stream_line(eng.stats(), "[nc-http]");
         std::fflush(stderr);
         nc_close_sock(cli);
     }

@@ -117,7 +117,7 @@ void print_usage() {
         "  --peer-direct 0|1      Direct hardware PCIe flag signaling for --peer-device (or STRATA_PEER_DIRECT_SIGNAL=1)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
-        "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096; 2048 with --prefill-stream 1)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -125,6 +125,12 @@ void print_usage() {
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
         "  --kv-resident N        Stream DSA K/V from pinned RAM; keep the N newest tokens per DSA layer in VRAM\n"
         "                         (default: 0 = off, the whole --ctx in VRAM). Not with --elastic.\n"
+        "  --prefill-stream 0|1   Prompt chunks upload the experts not in VRAM over PCIe and compute them on the GPU\n"
+        "                         (1, default) or compute them on the CPU (0, the old path)\n"
+        "  --prefill-stream-min N Smallest chunk in tokens that uploads (default: 0 = auto 256)\n"
+        "  --prefill-stream-slots N  VRAM staging slots, one expert each (default: 0 = auto 48)\n"
+        "  --prefill-cpu-share 0|1   The CPU computes the experts with the fewest tokens of an uploading chunk\n"
+        "                         beside the GPU (default: auto = 1)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -571,6 +577,10 @@ int main(int argc, char** argv) {
             const std::string v = nx();
             opts.elastic = (v == "1" || v == "on" || v == "true");
         }
+        else if (a == "--prefill-stream") opts.prefill_stream = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prefill-stream-min") opts.prefill_stream_min = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prefill-stream-slots") opts.prefill_stream_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prefill-cpu-share") opts.prefill_cpu_share = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv-resident") opts.kv_resident = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv") {
@@ -706,6 +716,7 @@ int main(int argc, char** argv) {
                 auto t1 = std::chrono::steady_clock::now();
                 double pp_s = std::chrono::duration<double>(t1 - t0).count();
                 double pp_tps = (double)pp_n / pp_s;
+                strata::nemochonk::nc_print_pf_stream_line(eng.stats(), "[bench pp]");
 
                 eng.reset_stats();
                 auto tg0 = std::chrono::steady_clock::now();
@@ -759,6 +770,7 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
     strata::nemochonk::nc_print_kv_stream_line(st, "[nc]");
+    strata::nemochonk::nc_print_pf_stream_line(st, "[nc]");
                 std::fflush(stdout);
             }
         }
@@ -922,5 +934,6 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
     strata::nemochonk::nc_print_kv_stream_line(st, "[nc]");
+    strata::nemochonk::nc_print_pf_stream_line(st, "[nc]");
     return 0;
 }

@@ -2397,6 +2397,175 @@ static bool test_tekken_consecutive_turns() {
     return pass;
 }
 
+// --prefill-stream: experts uploaded through NcPrefillStager's staging buffers (2 slots each, so the 3 buffers are
+// reused many times) and run in batches with relative task offsets must match the same experts run from VRAM in one
+// grouped call. Also checks nc_pick_cpu_share's balance rule.
+static bool test_prefill_stream_stager() {
+    bool ok = true;
+    {
+        // CPU 10 us/task, GPU 100 us/expert: the 1- and 2-token experts go to the CPU, the 50-token one never.
+        std::vector<int> counts = {50, 1, 2, 40, 1, 30};
+        std::vector<bool> m = nc_pick_cpu_share(counts, 10.0, 100.0);
+        const bool share_ok = m[1] && m[2] && m[4] && !m[0];
+        std::vector<bool> none = nc_pick_cpu_share(counts, 0.0, 100.0);
+        const bool none_ok = std::none_of(none.begin(), none.end(), [](bool b) { return b; });
+        std::printf("[%s] Prefill CPU share pick: small experts to the CPU, large to the GPU\n",
+                    (share_ok && none_ok) ? "PASS" : "FAIL");
+        ok &= share_ok && none_ok;
+    }
+    std::mt19937 rng(4242);
+    const int T = 96, L = 768, I = 1024, E = 14, K = 3;
+    const size_t w1p_b = (size_t)I * (L / 2), w1s_b = (size_t)I * (L / 32);
+    const size_t w2p_b = (size_t)L * (I / 2), w2s_b = (size_t)L * (I / 32);
+    const size_t eb = w1p_b + w1s_b + w2p_b + w2s_b;
+    std::vector<uint8_t> host((size_t)E * eb);
+    for (int e = 0; e < E; ++e) {
+        uint8_t* b = host.data() + (size_t)e * eb;
+        for (size_t i = 0; i < w1p_b; ++i) b[i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < w1s_b; ++i) b[w1p_b + i] = (uint8_t)(122 + rng() % 5);
+        for (size_t i = 0; i < w2p_b; ++i) b[w1p_b + w1s_b + i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < w2s_b; ++i) b[w1p_b + w1s_b + w2p_b + i] = (uint8_t)(122 + rng() % 5);
+    }
+    const bool registered = cudaHostRegister(host.data(), host.size(), cudaHostRegisterPortable) == cudaSuccess;
+    if (!registered) (void)cudaGetLastError();
+
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<__nv_bfloat16> lat((size_t)T * L);
+    for (auto& v : lat) v = __float2bfloat16(nd(rng));
+    std::vector<std::vector<std::pair<int, float>>> buckets((size_t)E);
+    std::uniform_real_distribution<float> ud(0.1f, 1.0f);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> ids(E);
+        for (int e = 0; e < E; ++e) ids[(size_t)e] = e;
+        std::shuffle(ids.begin(), ids.end(), rng);
+        for (int k = 0; k < K; ++k) buckets[(size_t)ids[(size_t)k]].push_back({t, ud(rng)});
+    }
+
+    uint8_t* d_res = nullptr;     // reference: every expert resident in VRAM
+    uint8_t* d_ring = nullptr;
+    __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+    int32_t* d_tok = nullptr; float* d_wt = nullptr; float *d_acc_ref = nullptr, *d_acc = nullptr;
+    GpuExpertGroup* d_grp = nullptr;
+    const int max_tasks = T * K;
+    cudaMalloc(&d_res, (size_t)E * eb);
+    cudaMemcpy(d_res, host.data(), (size_t)E * eb, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_lat, (size_t)T * L * 2);
+    cudaMemcpy(d_lat, lat.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_inter, (size_t)max_tasks * I * 2);
+    cudaMalloc(&d_tok, (size_t)2 * max_tasks * 4);
+    cudaMalloc(&d_wt, (size_t)2 * max_tasks * 4);
+    cudaMalloc(&d_grp, (size_t)2 * max_tasks * sizeof(GpuExpertGroup));
+    cudaMalloc(&d_acc_ref, (size_t)T * L * 4);
+    cudaMalloc(&d_acc, (size_t)T * L * 4);
+    cudaMemset(d_acc_ref, 0, (size_t)T * L * 4);
+    cudaMemset(d_acc, 0, (size_t)T * L * 4);
+
+    // Reference groups (all resident, absolute offsets) in [0, max_tasks); streamed groups after them.
+    std::vector<GpuExpertGroup> hg;
+    std::vector<int32_t> htok;
+    std::vector<float> hwt;
+    auto add_groups = [&](const uint8_t* base, const std::vector<std::pair<int, float>>& b, int rel0) {
+        for (size_t i = 0; i < b.size(); i += 8) {
+            const int c = (int)std::min<size_t>(8, b.size() - i);
+            GpuExpertGroup g{base, base + w1p_b, base + w1p_b + w1s_b, base + w1p_b + w1s_b + w2p_b,
+                             (int32_t)((int)htok.size() - rel0), c};
+            hg.push_back(g);
+            for (int j = 0; j < c; ++j) { htok.push_back(b[i + j].first); hwt.push_back(b[i + j].second); }
+        }
+    };
+    for (int e = 0; e < E; ++e) add_groups(d_res + (size_t)e * eb, buckets[(size_t)e], 0);
+    const int ref_groups = (int)hg.size(), ref_tasks = (int)htok.size();
+
+    NcPrefillStager st;
+    cudaMalloc(&d_ring, (size_t)NcPrefillStager::NBUF * 2 * eb);
+    ok &= st.init(d_ring, eb, 2);
+    std::vector<NcPfBatch> batches;
+    std::vector<int> up;
+    for (int e = 0; e < E; ++e) {
+        const uint8_t* slot = st.add_expert(batches, up, e, (int)hg.size(), (int)htok.size());
+        add_groups(slot, buckets[(size_t)e], batches.back().task_start);
+        batches.back().n_groups = (int)hg.size() - batches.back().grp_start;
+        batches.back().n_tasks = (int)htok.size() - batches.back().task_start;
+    }
+    cudaMemcpy(d_grp, hg.data(), hg.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tok, htok.data(), htok.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wt, hwt.data(), hwt.size() * 4, cudaMemcpyHostToDevice);
+
+    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, ref_groups, d_tok, d_wt, d_inter, d_acc_ref, L, I, 16.0f, nullptr, false);
+    cudaDeviceSynchronize();
+
+    // The resident groups split into pieces (cap 50 tasks, at least 4 pieces) give the same sums.
+    {
+        std::vector<GpuExpertGroup> pg(hg.begin(), hg.begin() + ref_groups);
+        std::vector<NcPfBatch> pieces;
+        nc_split_group_pieces(pg.data(), ref_groups, ref_tasks, 4, 50, pieces);
+        int cover_g = 0, cover_t = 0;
+        bool shape_ok = pieces.size() >= 4;
+        for (const auto& p : pieces) {
+            shape_ok &= p.grp_start == cover_g && p.task_start == cover_t && p.n_tasks <= 50 && p.n_tasks > 0;
+            cover_g += p.n_groups; cover_t += p.n_tasks;
+        }
+        shape_ok &= cover_g == ref_groups && cover_t == ref_tasks;
+        GpuExpertGroup* d_pg = nullptr; float* d_acc_p = nullptr;
+        cudaMalloc(&d_pg, pg.size() * sizeof(GpuExpertGroup));
+        cudaMalloc(&d_acc_p, (size_t)T * L * 4);
+        cudaMemset(d_acc_p, 0, (size_t)T * L * 4);
+        cudaMemcpy(d_pg, pg.data(), pg.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        for (const auto& p : pieces) {
+            nc_mxfp4_experts_gpu_grouped(d_lat, d_pg + p.grp_start, p.n_groups, d_tok + p.task_start, d_wt + p.task_start,
+                                         d_inter, d_acc_p, L, I, 16.0f, nullptr, false);
+        }
+        cudaDeviceSynchronize();
+        std::vector<float> a((size_t)T * L), b((size_t)T * L);
+        cudaMemcpy(a.data(), d_acc_ref, a.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), d_acc_p, b.size() * 4, cudaMemcpyDeviceToHost);
+        double dt = 0, xa = 0, xb = 0;
+        for (size_t i = 0; i < a.size(); ++i) { dt += (double)a[i] * b[i]; xa += (double)a[i] * a[i]; xb += (double)b[i] * b[i]; }
+        const double cp = dt / (std::sqrt(xa * xb) + 1e-12);
+        const bool pass = shape_ok && cp > 0.99999;
+        std::printf("[%s] Expert groups split into %d pieces of <= 50 tasks vs one call: cos=%.7f\n",
+                    pass ? "PASS" : "FAIL", (int)pieces.size(), cp);
+        ok &= pass;
+        cudaFree(d_pg); cudaFree(d_acc_p);
+    }
+
+    cudaStream_t cs = nullptr, cp = nullptr;
+    cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking);
+    cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking);
+    auto src = [&](int e) { return (const uint8_t*)(host.data() + (size_t)e * eb); };
+    int issued = 0;
+    while (issued < (int)batches.size() && issued < NcPrefillStager::NBUF) st.upload(cp, batches[(size_t)issued++], up, eb, src);
+    for (size_t bi = 0; bi < batches.size(); ++bi) {
+        const NcPfBatch& b = batches[bi];
+        st.wait_upload(cs, b);
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_grp + b.grp_start, b.n_groups, d_tok + b.task_start, d_wt + b.task_start,
+                                     d_inter, d_acc, L, I, 16.0f, cs, false);
+        st.mark_done(cs, b);
+        if (issued < (int)batches.size()) st.upload(cp, batches[(size_t)issued++], up, eb, src);
+    }
+    const cudaError_t ce = cudaStreamSynchronize(cs);
+    std::vector<float> ref((size_t)T * L), got((size_t)T * L);
+    cudaMemcpy(ref.data(), d_acc_ref, ref.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(got.data(), d_acc, got.size() * 4, cudaMemcpyDeviceToHost);
+    double dot = 0, na = 0, nb = 0, max_d = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        dot += (double)ref[i] * got[i]; na += (double)ref[i] * ref[i]; nb += (double)got[i] * got[i];
+        max_d = std::max(max_d, (double)std::fabs(ref[i] - got[i]));
+    }
+    const double cos_v = dot / (std::sqrt(na * nb) + 1e-12);
+    const bool pass = ce == cudaSuccess && cos_v > 0.99999 && na > 0.0 && (int)batches.size() == (E + 1) / 2 &&
+                      ref_tasks == T * K;
+    std::printf("[%s] Prefill stream: %d experts through %d staging batches (%s host) vs resident: cos=%.7f max_abs=%.6f\n",
+                pass ? "PASS" : "FAIL", E, (int)batches.size(), registered ? "page-locked" : "pageable", cos_v, max_d);
+    ok &= pass;
+    st.destroy();
+    cudaStreamDestroy(cs); cudaStreamDestroy(cp);
+    cudaFree(d_res); cudaFree(d_ring); cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_tok); cudaFree(d_wt);
+    cudaFree(d_grp); cudaFree(d_acc_ref); cudaFree(d_acc);
+    if (registered) cudaHostUnregister(host.data());
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2438,6 +2607,7 @@ int main() {
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
+    ok &= test_prefill_stream_stager();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
