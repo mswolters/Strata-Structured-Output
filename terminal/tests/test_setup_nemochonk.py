@@ -382,6 +382,35 @@ class TestNemochonkTui(unittest.TestCase):
         )
         self.assertEqual(s_asst, "<s>[INST]Hi[/INST]Hello</s>")
 
+    def test_render_v15_prompt_images_are_img_placeholders(self):
+        # frontend._parts_of's list form: text joined, one [IMG] per image, in content order (the engine reads each
+        # [IMG] as one picture's rows + [IMG_END], images_of gives the pictures in the same order)
+        msgs = [
+            {"role": "user", "content": [{"type": "image", "source": "data:image/png;base64,AA"},
+                                         {"type": "text", "text": "What is "},
+                                         {"type": "text", "text": "this?"}]},
+            {"role": "assistant", "content": "A cat."},
+            {"role": "user", "content": [{"type": "text", "text": "And "}, {"type": "image", "source": "/tmp/b.png"}]},
+        ]
+        s = nemochonk_dialect.render_v15_prompt(msgs, reasoning_effort="none")
+        self.assertEqual(s, "<s>[INST][IMG]What is this?[/INST]A cat.</s>[INST]And [IMG][/INST][THINK][/THINK]")
+        self.assertEqual(s.count(nemochonk_kind.IMAGE_TOKEN), len(frontend.images_of(msgs)))
+        self.assertNotIn("'type'", s)
+
+    def test_sampling_keys_send_image_paths(self):
+        keys = server.StrataEngine.sampling_keys(
+            {"temperature": 0.5, "strata_hy4_images": ["/tmp/a b.png", "/tmp/100%.jpg"]}, nemochonk=True)
+        self.assertEqual(keys, " temperature=0.5 image=/tmp/a%20b.png image=/tmp/100%25.jpg")
+        self.assertEqual(server.StrataEngine.sampling_keys({"temperature": 0.5}, nemochonk=True), " temperature=0.5")
+
+    def test_has_vision_follows_engine_images_info(self):
+        svc = server.Service.__new__(server.Service)
+        svc.vision, svc.hy4, svc.inkling, svc.ling32, svc.nemochonk = None, False, False, False, True
+        svc.engine = mock.Mock(info={"images": 1})
+        self.assertTrue(svc.has_vision())
+        svc.engine = mock.Mock(info={})
+        self.assertFalse(svc.has_vision())
+
     def test_nemochonk_dialect_official_tool_calls_tag(self):
         d = nemochonk_dialect.NemochonkDialect()
         chunks = [

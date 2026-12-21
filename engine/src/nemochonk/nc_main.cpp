@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <cerrno>
 #include <chrono>
@@ -89,6 +90,22 @@ bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
         out.push_back(v);
     }
     return !out.empty();
+}
+
+// An `image=` value of a GEN line: a path ends at the next space, so serve sends a space as %20 and a percent sign as
+// %25 (serve/hy4_kind.encode_path); any %XX is decoded.
+std::string pct_decode(const std::string& s) {
+    auto hex = [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; };
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && hex(s[i + 1]) && hex(s[i + 2])) {
+            o += static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else {
+            o += s[i];
+        }
+    }
+    return o;
 }
 
 // Shared with MTP speculative sampling (nc_sampling.hpp), so both draw from exactly the same distribution.
@@ -234,10 +251,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 #else
     const char* token_mask_info = "";
 #endif
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d%s n_vocab=%d "
+    // images=1: --mmproj is loaded, so GEN takes `image=<path>` keys (one per [IMG] placeholder of the ids)
+    const char* images_info = eng.has_mmproj() ? " images=1" : "";
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d%s%s n_vocab=%d "
                 "conversation_cache_mib=%lld conversation_cache_slots=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
-                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, token_mask_info, cfg.vocab_size,
+                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, token_mask_info, images_info, cfg.vocab_size,
                 (long long)eng.conversation_cache_mib(), eng.conversation_cache_slots());
     std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
@@ -373,6 +392,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             bool prefill_only = false;
             int grammar = 0;   // grammar=1: a MASK line before every token (structured output, Strata's server)
             std::string tok_csv;
+            std::vector<std::string> image_paths;   // image=<path> keys, in prompt order (one per [IMG] of the ids)
             std::string tok;
             while (iss >> tok) {
                 const size_t eq = tok.find('=');
@@ -400,6 +420,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     } else if (k == "grammar") {
                         int iv = 0;
                         if (parse_i32_safe(v, iv)) grammar = iv;
+                    } else if (k == "image") {
+                        image_paths.push_back(pct_decode(v));
                     }
                     // Ignore unknown key=val gracefully
                 } else {
@@ -454,30 +476,92 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
-            if ((int)ids.size() > opts.max_ctx) {
+            // Pictures (image=<path> keys, INFO images=1): each [IMG] of the ids is one picture's place.  It is read as the
+            // picture's rows ([IMG_BREAK] rows included, the encoder's output) and then [IMG_END].  A request without
+            // image keys reads its ids as they are, [IMG] included.
+            std::string err;
+            std::vector<int> img_at;                       // index in ids of each [IMG] placeholder
+            std::vector<std::vector<uint16_t>> img_rows;   // each picture's rows, bf16 [n x dim]
+            std::vector<int> img_n;
+            if (!image_paths.empty()) {
+                if (!eng.has_mmproj()) {
+                    std::printf("ERR image: this engine was started without --mmproj\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                for (int i = 0; i < (int)ids.size(); ++i)
+                    if (ids[(size_t)i] == TekkenTokenizer::ID_IMG) img_at.push_back(i);
+                if (img_at.size() != image_paths.size()) {
+                    std::printf("ERR image: %zu image keys for %zu [IMG] placeholders\n", image_paths.size(), img_at.size());
+                    std::fflush(stdout);
+                    continue;
+                }
+                bool img_ok = true;
+                for (const auto& p : image_paths) {
+                    std::vector<uint16_t> rows;
+                    int n = 0;
+                    if (!eng.encode_image_file(p, rows, n, err) || n <= 0) {
+                        if (err.empty()) err = "the encoder gave no rows for " + p;
+                        img_ok = false;
+                        break;
+                    }
+                    img_rows.push_back(std::move(rows));
+                    img_n.push_back(n);
+                }
+                if (!img_ok) {
+                    std::printf("ERR image: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            // the prompt as the engine reads it: text runs of ids, and per picture its rows then [IMG_END]
+            struct Piece {
+                const int* toks = nullptr;
+                const uint16_t* emb = nullptr;
+                int len = 0;
+            };
+            static const int kImgEnd = TekkenTokenizer::ID_IMG_END;
+            const int dim = eng.config().dim;
+            int n_prompt = (int)ids.size();
+            for (size_t k = 0; k < img_at.size(); ++k) n_prompt += img_n[k];   // [IMG] -> rows + [IMG_END]: n more each
+            if (n_prompt > opts.max_ctx) {
                 std::printf("ERR prompt_exceeds_ctx\n");
                 std::fflush(stdout);
                 continue;
             }
 
             if (is_stopped()) {
-                std::printf("DONE 0 %zu 0.00 0.00 stopped 0 0 0\n", ids.size());
+                std::printf("DONE 0 %d 0.00 0.00 stopped 0 0 0\n", n_prompt);
                 std::fflush(stdout);
                 continue;
             }
 
-            std::string err;
-            const int reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+            // a cached prefix ends before the first picture (the engine keeps a picture's cells as no token)
+            const int reuse_len = img_at.empty() ? (int)ids.size() : img_at[0] + 1;
+            const int reused = eng.reuse_prefix(ids.data(), reuse_len, err);
             if (reused < 0) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
             }
 
+            std::vector<Piece> pieces;
+            {
+                int at = reused;
+                for (size_t k = 0; k < img_at.size(); ++k) {
+                    if (img_at[k] > at) pieces.push_back({ids.data() + at, nullptr, img_at[k] - at});
+                    pieces.push_back({nullptr, img_rows[k].data(), img_n[k]});
+                    pieces.push_back({&kImgEnd, nullptr, 1});
+                    at = img_at[k] + 1;
+                }
+                if ((int)ids.size() > at) pieces.push_back({ids.data() + at, nullptr, (int)ids.size() - at});
+            }
+
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
-            const int delta = (int)ids.size() - reused;
+            int delta = 0;
+            for (const Piece& pc : pieces) delta += pc.len;
             // the engine's resolved chunk: the caller's opts.max_chunk stays 0 for auto, which read prompts one token a step
             const int step_chunk = std::max(1, eng.max_chunk());
             bool prefill_err = false;
@@ -486,32 +570,41 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             eng.reset_stats();
             auto t0 = std::chrono::steady_clock::now();
             int off = 0;
-            while (off < delta) {
-                if (is_stopped()) {
-                    stopped_prefill = true;
-                    break;
-                }
-                const int chunk = std::min(delta - off, step_chunk);
-                const bool is_last = (off + chunk == delta);
-                if (is_last && max_new > 0 && grammar == 1 && !take_mask()) {
-                    stopped_prefill = true;
-                    break;
-                }
-                const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
-                int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
-                                        want_logits ? &logits : nullptr, greedy_ptr, err)) {
-                    std::printf("ERR %s\n", err.c_str());
+            for (const Piece& pc : pieces) {
+                int poff = 0;
+                while (poff < pc.len) {
+                    if (is_stopped()) {
+                        stopped_prefill = true;
+                        break;
+                    }
+                    const int chunk = std::min(pc.len - poff, step_chunk);
+                    const bool is_last = (off + chunk == delta);
+                    if (is_last && max_new > 0 && grammar == 1 && !take_mask()) {
+                        stopped_prefill = true;
+                        break;
+                    }
+                    const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
+                    int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
+                    const bool ok = pc.emb != nullptr
+                        ? eng.forward_embeddings_bf16(pc.emb + (size_t)poff * (size_t)dim, chunk, want_logits,
+                                                      want_logits ? &logits : nullptr, greedy_ptr, err)
+                        : eng.forward_tokens(pc.toks + poff, chunk, want_logits,
+                                             want_logits ? &logits : nullptr, greedy_ptr, err);
+                    if (!ok) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        prefill_err = true;
+                        break;
+                    }
+                    poff += chunk;
+                    off += chunk;
+                    const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
+                    std::printf("PP %d %d %.2f %.2f\n", reused + off, n_prompt, cur_pp_ms, pp_tps);
                     std::fflush(stdout);
-                    prefill_err = true;
-                    break;
                 }
-                off += chunk;
-                const double cur_pp_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0).count();
-                const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
-                std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
-                std::fflush(stdout);
+                if (stopped_prefill || prefill_err) break;
             }
             if (prefill_err) continue;
 
@@ -527,12 +620,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 continue;
             }
             if (stopped_prefill) {
-                std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d\n", ids.size(), pp_ms, reused);
+                std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d\n", n_prompt, pp_ms, reused);
                 std::fflush(stdout);
                 continue;
             }
             if (max_new == 0) {
-                std::printf("DONE 0 %zu %.2f 0.00 length 0 0 %d\n", ids.size(), pp_ms, reused);
+                std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d\n", n_prompt, pp_ms, reused);
                 std::fflush(stdout);
                 continue;
             }
@@ -634,8 +727,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();
-            std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d\n",
-                        gen_cnt, ids.size(), pp_ms, tg_ms, finish,
+            std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d\n",
+                        gen_cnt, n_prompt, pp_ms, tg_ms, finish,
                         (unsigned long long)st.mtp_accepted,
                         (unsigned long long)st.mtp_drafted,
                         reused);

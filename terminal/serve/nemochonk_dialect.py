@@ -38,6 +38,30 @@ EFFORT = {
 }
 
 
+IMG = "[IMG]"
+
+
+def content_text(content) -> str:
+    """A message's content as prompt text.  The list form (serve/frontend.py `_parts_of`: text items and image items, in
+    order) joins its text and writes one `[IMG]` per image: the engine reads each `[IMG]` as that picture's rows and
+    `[IMG_END]` (`image=<path>` keys of the GEN line, in prompt order, as `frontend.images_of` lists them)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "image":
+                out.append(IMG)
+            elif isinstance(item.get("text"), str):
+                out.append(item["text"])
+        return "".join(out)
+    return str(content)
+
+
 def render_v15_prompt(
     messages: list[dict],
     tools: list[dict] | None = None,
@@ -58,7 +82,7 @@ def render_v15_prompt(
         sys_chunks.append("[AVAILABLE_TOOLS]" + json.dumps(tools, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
     for m in messages:
         if m.get("role") in ("system", "developer") and m.get("content"):
-            sys_chunks.append(str(m["content"]))
+            sys_chunks.append(content_text(m["content"]))
     if sys_chunks:
         parts.append("[SYSTEM_PROMPT]" + "\n\n".join(sys_chunks) + "[/SYSTEM_PROMPT]")
 
@@ -70,7 +94,7 @@ def render_v15_prompt(
         role = m.get("role", "")
         if role in ("system", "developer"):
             continue
-        content = m.get("content") or ""
+        content = content_text(m.get("content"))
         if role == "assistant":
             rc = m.get("reasoning_content") or ""
             if rc:

@@ -19,6 +19,11 @@ REFUSED = {
 }
 
 
+NO_IMAGES_REPLY = ("this NemoChonk engine cannot read images: start it with the vision projector (--mmproj, the mmproj-*.gguf "
+                   "beside the model), or update Strata (an engine that reads images says images=1 at its start)")
+IMAGE_TOKEN = "[IMG]"            # one per picture in the prompt (serve/nemochonk_dialect.content_text)
+
+
 def _base(exe) -> str:
     return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
 
@@ -158,3 +163,17 @@ def end_ids(tokenizer) -> set[int]:
         if len(got) == 1:
             ids.add(int(got[0]))
     return ids
+
+
+def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
+    """The picture files of one request, in prompt order, for the engine to read (`image=<path>` keys; the form of
+    Hy4's: serve/hy4_kind.write_images, with a folder of its own)."""
+    import tempfile
+    from serve import hy4_kind
+    return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
+
+
+def encode_path(path) -> str:
+    """A file path as the GEN line's `image=` value (a space as %20, a percent sign as %25; the engine decodes them)."""
+    from serve import hy4_kind
+    return hy4_kind.encode_path(path)

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <memory>
 #include <random>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -394,6 +395,8 @@ public:
                            int& out_tokens, std::string& err) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
                           int& out_tokens, std::string& err) const;
+    // (one encode with its working memory lent from the expert cache, see nc_engine.cu)
+    bool encode_with_loan(const std::function<bool(const std::function<uint8_t*(size_t)>&)>& run, std::string& err) const;
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),

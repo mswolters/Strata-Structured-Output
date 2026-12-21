@@ -860,6 +860,54 @@ struct NcEngine::Impl {
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         NC_CUDA_CHECK(cudaDeviceSynchronize());
         carve_chunk_bufs(g, cfg, gpus.size() == 1, g.small_T, g.small_base);
+        if (!restore_lent(g, stats, err)) return false;
+        g.loan_k = 0;
+        g.loan_T = 0;
+        return true;
+    }
+
+    // The vision encoder's working memory (nc_mmproj) out of the same bands: the last k bands of GPU 0's expert cache,
+    // at most lend_kmax as a prompt's loan.  *out = nullptr when nothing is lent (lending off, or more bands needed):
+    // the encoder then allocates its own.  A prompt loan still out (a prefill=1 request keeps it) goes back first.
+    // False only on a GPU error.
+    int enc_loan_k = 0;
+    bool lend_encoder(const NcConfig& cfg, size_t bytes, uint8_t** out, NcStats& stats, std::string& err) {
+        *out = nullptr;
+        auto& g = gpus[0];
+        if (!g.lend_on || enc_loan_k > 0 || bytes == 0) return true;
+        const int k = nc_lend_bands(bytes, g.lend_band);
+        if (k > g.lend_kmax || k > g.lend_bands) {
+            std::fprintf(stderr, "[nc] vision encoder: needs %zu MiB, more than the %d expert cache bands that can be lent: "
+                                 "it allocates its own\n", bytes >> 20, g.lend_kmax);
+            return true;
+        }
+        if (!return_loan(cfg, stats, err)) return false;
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaDeviceSynchronize());
+        const int first = g.lend_bands - k;
+        for (MoeLayerWeights* mp : g.lend_moes) {
+            commit_promos(*mp);
+            nc_lend_slots(mp->slot_to_expert, mp->expert_to_slot, mp->slot_last_use, first, mp->full_slots, mp->lent);
+            mp->vram_slots = std::min(mp->full_slots, first);
+        }
+        enc_loan_k = k;
+        *out = g.lend_arena + (size_t)first * g.lend_band;
+        std::fprintf(stderr, "[nc] vision encoder: borrowed %d expert cache bands (%.0f MiB) for %zu MiB\n", k,
+                     (double)k * (double)g.lend_band / (1024.0 * 1024.0), bytes >> 20);
+        return true;
+    }
+
+    bool return_encoder(NcStats& stats, std::string& err) {
+        auto& g = gpus[0];
+        if (enc_loan_k == 0) return true;
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaDeviceSynchronize());
+        enc_loan_k = 0;
+        return restore_lent(g, stats, err);
+    }
+
+    // Copies the lent experts back into their slots from RAM and gives every layer its full cache again.
+    bool restore_lent(GpuCtx& g, NcStats& stats, std::string& err) {
         for (MoeLayerWeights* mp : g.lend_moes) {
             commit_promos(*mp);
             mp->vram_slots = mp->full_slots;
@@ -879,9 +927,6 @@ struct NcEngine::Impl {
             }
         }
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
-        g.loan_k = 0;
-        g.loan_T = 0;
-        (void)err;
         return true;
     }
 
@@ -5543,16 +5588,39 @@ bool NcEngine::has_mmproj() const {
     return impl_ && impl_->mmproj.is_loaded();
 }
 
+// One image encode with its working memory lent from the expert cache (--prefill-lend; else the encoder allocates
+// it), given back and the experts copied back however the encode ends.
+bool NcEngine::encode_with_loan(const std::function<bool(const std::function<uint8_t*(size_t)>&)>& run, std::string& err) const {
+    NcStats loan_stats;   // (the loan's copies are not the prompt's: stats_ stays as it is)
+    bool gpu_ok = true;
+    std::string lend_err;
+    const NcMmprojEncoder::Borrow borrow = [&](size_t bytes) -> uint8_t* {
+        uint8_t* p = nullptr;
+        if (!impl_->lend_encoder(cfg_, bytes, &p, loan_stats, lend_err)) gpu_ok = false;
+        return p;
+    };
+    const bool ok = run(borrow);
+    std::string ret_err;
+    const bool back = impl_->return_encoder(loan_stats, ret_err);
+    if (!gpu_ok) { err = lend_err; return false; }
+    if (!back) { err = ret_err; return false; }
+    return ok;
+}
+
 bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                                  int& out_tokens, std::string& err) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+    return encode_with_loan([&](const NcMmprojEncoder::Borrow& b) {
+        return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err, b);
+    }, err);
 }
 
 bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
                                 int& out_tokens, std::string& err) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
+    return encode_with_loan([&](const NcMmprojEncoder::Borrow& b) {
+        return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err, b);
+    }, err);
 }
 
 }  // namespace strata::nemochonk
