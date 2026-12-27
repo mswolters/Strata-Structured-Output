@@ -100,11 +100,16 @@ int own_reader_run(const OwnReaderOptions& o) {
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
 #ifdef STRATA_VIT_GPU
-    if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+    // warm up before READY with a tiny picture: it loads the GPU code; the work buffers for the largest picture are claimed by load() above.
+    // STRATA_VIT_WARMUP=full warms up at the largest picture (a whole extra read), =0 not at all.
+    const char* warm_env = std::getenv("STRATA_VIT_WARMUP");
+    const std::string warm = warm_env ? warm_env : "";
+    if (gpu && warm != "0") {
+        const int side = warm == "full" ? 2048 : 256;
         const auto w0 = clock::now();
         ImageU8 gray;
-        gray.w = gray.h = 2048;
-        gray.rgb.assign((size_t) 2048 * 2048 * 3, 128);
+        gray.w = gray.h = side;
+        gray.rgb.assign((size_t) side * side * 3, 128);
         PreparedImage wp;
         std::vector<float> rows;
         int nx = 0, ny = 0;
