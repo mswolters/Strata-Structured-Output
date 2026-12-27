@@ -3442,6 +3442,9 @@ class Vision:
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        # opt-in ("elastic_unload_after_read": true): it stops as soon as a request's pictures are read, before the prompt, so the reply has
+        # every expert back on the card; a new picture then pays the start again
+        self.unload_after_read = self.elastic and cfg.get("elastic_unload_after_read") is True
         if not lazy and not self.elastic:
             try:
                 self._start()
@@ -5363,19 +5366,22 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            v.unload()
-            back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
-            # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-            print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
-                  flush=True)
-            self.vision_held = False
+            self._vision_give_back(f"after {v.elastic_idle_s:g} s without a picture")
             return "down"
         finally:
             self.fifo.release()
+
+    def _vision_give_back(self, why: str):
+        """Stop the elastic encoder and let the expert cache take its VRAM back (the caller holds self.fifo)."""
+        self.vision.unload()
+        back = ""
+        if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+            out = self.engine.vram(self._engine_reserve())
+            back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                    f"{out.get('expert_cache_full_mib')} MiB)")
+        # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
+        print(f"[strata] images: the image encoder stopped {why}{back}", flush=True)
+        self.vision_held = False
 
     def start_vision_idle(self):
         v = self.vision
@@ -6312,6 +6318,8 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    if getattr(self.vision, "unload_after_read", False) and (self.vision_held or self.vision.alive()):
+                        self._vision_give_back("after reading")
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.

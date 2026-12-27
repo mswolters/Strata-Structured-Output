@@ -107,6 +107,29 @@ class Elastic(unittest.TestCase):
         self.picture()
         self.assertEqual(self.engine.calls[-1], 2048)
 
+    def test_unload_after_read_gives_the_room_back_before_the_prompt(self):
+        self.vision.unload_after_read = True
+        self.picture()                                      # prepare() ends before the engine reads the prompt
+        self.assertEqual(self.engine.calls, [2048, 0])
+        self.assertFalse(self.vision.up or self.svc.vision_held)
+        self.assertEqual(self.svc._vision_idle_down(force=True), "nothing")
+        self.picture()                                      # the next picture starts it again
+        self.assertEqual((self.vision.starts, self.engine.calls), (2, [2048, 0, 2048, 0]))
+
+    def test_unload_after_read_also_after_a_picture_that_failed(self):
+        self.vision.unload_after_read = True
+        with mock.patch.object(self.vision, "encode", side_effect=ValueError("cannot read")), self.assertRaises(ValueError):
+            self.picture()
+        self.assertEqual(self.engine.calls, [2048, 0])
+        self.assertFalse(self.vision.up)
+
+    def test_unload_after_read_is_opt_in_and_needs_elastic(self):
+        base = {"exe": "e", "mmproj": "m", "model": "t"}
+        on = {"elastic_unload_after_read": True}
+        self.assertFalse(Vision({**base, "elastic": True}, lazy=True).unload_after_read)
+        self.assertFalse(Vision({**base, **on}, lazy=True).unload_after_read)
+        self.assertTrue(Vision({**base, **on, "elastic": True}, lazy=True).unload_after_read)
+
     def test_an_engine_that_cannot_shrink_still_gets_its_encoder(self):
         self.engine.elastic = False
         self.picture()
