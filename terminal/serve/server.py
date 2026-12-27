@@ -4828,6 +4828,7 @@ class Service:
         self.before_load_strict = False                  # #1997: refuse (503) whenever it fails
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
+        self.start_reserve_mib = 0                       # AMD: the start's --vram-reserve-mib, kept free under an elastic encoder too (main)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
@@ -5308,7 +5309,8 @@ class Service:
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
         if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
-                out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
+                reserve = (self.vram_reserve or 0) if self.vram_reserve_asked else self.start_reserve_mib
+                out = self.engine.vram(reserve + v.elastic_mib)
                 self.vision_held = True
                 print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
@@ -10703,6 +10705,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                      else None)
     svc.backend = telemetry_backend
+    if a.engine == "strata" and cfg.get("backend") == "hip":
+        try:
+            flags = [str(x) for x in (cfg.get("args") or [])]
+            svc.start_reserve_mib = max(0, int(flags[flags.index("--vram-reserve-mib") + 1]))
+        except (ValueError, IndexError):
+            pass                                         # the engine refuses such a value itself
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time

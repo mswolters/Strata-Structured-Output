@@ -96,6 +96,17 @@ class Elastic(unittest.TestCase):
         self.svc._vision_idle_down()
         self.assertEqual(self.engine.calls[-1], 1000)       # back to the asked reserve, not to 0
 
+    def test_the_starts_reserve_is_kept_under_the_encoder(self):
+        """AMD (main sets start_reserve_mib): the encoder's room comes from the expert cache, not from the start's reserve."""
+        self.svc.start_reserve_mib = 3072
+        self.picture()
+        self.svc.last_image_at = 0
+        self.svc._vision_idle_down()
+        self.assertEqual(self.engine.calls, [5120, 0])      # back to the full cache afterwards
+        self.svc.vram(0)                                    # a reserve asked for later wins, 0 too
+        self.picture()
+        self.assertEqual(self.engine.calls[-1], 2048)
+
     def test_an_engine_that_cannot_shrink_still_gets_its_encoder(self):
         self.engine.elastic = False
         self.picture()

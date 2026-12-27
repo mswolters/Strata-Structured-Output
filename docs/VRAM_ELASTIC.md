@@ -119,7 +119,9 @@ number the person or the app chose is kept). A start that finds no room (the res
 starting) is read by the CPU reader, which is the same program without `--gpu`, with the same picture tokens; the next start tries the card again.
 `"elastic": false` in the config's `"vision"` section keeps the reader on the card as before; `"elastic": true` asks for it on any card the
 reader runs on. Intel and a Mac keep their readers as they were (not measured there). AMD works the same way (the HIP reader, with the CPU reader beside it) but is
-off by default: there is no shrinking expert cache on HIP, so the reader's room stays in the reserve and the experts get nothing back (Radeon AI PRO R9700, Qwen
+off by default. With `"vram_elastic": true` beside `"elastic": true` the expert cache makes the reader's room and the start's `--vram-reserve-mib`
+stays free (RX 9070 XT, Qwen4-35B-A3B Q5_K_XL, 3 pictures: 3,497 slots, 2,735 while the reader runs, 3,497 again after it).
+Without `"vram_elastic"` the reader's room stays in the reserve and the experts get nothing back (Radeon AI PRO R9700, Qwen
 UD-Q4_K_XL: 7,959 slots on demand, 7,943 with the reader on the card, 8,411 with the CPU reader), and the first picture after a start takes 5 s longer (the HIP reader starts
 in 4.9 s, 1,480 MiB). It releases its VRAM when idle (30,585 to 32,098 MiB while it runs, back to 30,618 after 120 s). `"elastic": true` in the vision section asks for it. Not by default with a layer split, batch slots,
 `--kv-grow` or `--peer-device`.
