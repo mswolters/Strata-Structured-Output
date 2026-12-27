@@ -94,7 +94,6 @@ follow it whether a person or an agent writes the text. The short version:
 - Agree the scope in an issue before a large feature, a refactor or a change to a default.
 - One problem per pull request. Lead with the problem and the result, then the approach, then the validation
   (passed, failed and not run, kept apart) and the limits.
-- A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
 - Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
 - Change a default only where you measured it faster, and show the numbers with what they were measured on.
 - Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as

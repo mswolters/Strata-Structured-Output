@@ -60,8 +60,8 @@ an AI-generated summary of the diff is not a substitute for this explanation.
 - Keep unrelated formatting, cleanup, dependency changes, and speculative abstractions out of the PR.
 - Add documentation where it changes what a user or developer needs to know. Avoid repeated summaries,
   speculative roadmaps, and generated documentation with no actionable information.
-- Preserve existing behavior outside the intended change. New features are opt-in; follow the default-path
-  and performance requirements in [AGENTS.md](../AGENTS.md).
+- Preserve existing behavior outside the intended change. Follow the performance requirements in
+  [AGENTS.md](../AGENTS.md).
 - Read the complete diff, including generated files, before submitting. Remove debugging output, secrets,
   private paths, and accidental files.
 - Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only
