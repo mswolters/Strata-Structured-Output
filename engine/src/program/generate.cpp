@@ -11702,7 +11702,7 @@ int main(int argc, char** argv) {
                                       [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
 #if defined(STRATA_USE_HIP)
-        if (why == nullptr) why = "it is NVIDIA-only for now";
+        if (why == nullptr && !strata::core::vmm_available()) why = "this ROCm or GPU offers no virtual memory management";
 #endif
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
@@ -20009,7 +20009,7 @@ int main(int argc, char** argv) {
                 dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
             } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
             if (!xcache.segmented()) {
-                e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
+                e = "VRAM needs an engine started with --vram-elastic (a GPU with virtual memory management, --serve)";
                 return false;
             }
             if (src.complement_ready()) {

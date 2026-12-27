@@ -2,16 +2,23 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
 
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+// #533's segmented cache uses CUDA's virtual memory management (cuMem*), or HIP's (hipMem*, ROCm 6+) in the RDNA
+// backend.  Not in the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include <hip/hip_runtime.h>
+#include <hip/hip_version.h>
+#if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
+#define STRATA_EC_HIP_VMM 1
+#endif
+#endif
+#if (defined(STRATA_USE_HIP) && !defined(STRATA_EC_HIP_VMM)) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
 #define STRATA_EC_NO_VMM 1
 #endif
 
 #include <thread>
 #include <mutex>
 #include <cuda_runtime.h>
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(STRATA_EC_NO_VMM) && !defined(STRATA_EC_HIP_VMM)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
 
@@ -24,7 +31,7 @@
 #include <cstring>
 
 // (not in a SYCL build: its CUDA names are a compatibility layer without the PCI ids NVML is matched by)
-#if defined(_WIN32) && !defined(STRATA_EC_NO_VMM) && !defined(SYCL_LANGUAGE_VERSION)
+#if defined(_WIN32) && !defined(STRATA_EC_NO_VMM) && !defined(STRATA_EC_HIP_VMM) && !defined(SYCL_LANGUAGE_VERSION)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -323,7 +330,60 @@ bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
 // ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
 // runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
 // and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
-#if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_EC_HIP_VMM)
+namespace {
+// the same calls on HIP, under the names the shared code below uses
+using CUresult = hipError_t;
+using CUdevice = int;
+using CUdeviceptr = unsigned long long;
+using CUmemGenericAllocationHandle = hipMemGenericAllocationHandle_t;
+using CUmemAllocationProp = hipMemAllocationProp;
+using CUmemAccessDesc = hipMemAccessDesc;
+constexpr hipError_t CUDA_SUCCESS = hipSuccess;
+constexpr auto CU_MEM_LOCATION_TYPE_DEVICE = hipMemLocationTypeDevice;
+constexpr auto CU_MEM_ACCESS_FLAGS_PROT_READWRITE = hipMemAccessFlagsProtReadWrite;
+constexpr int CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 0;
+constexpr int CU_MEM_ALLOC_GRANULARITY_RECOMMENDED = 0;
+void* at(CUdeviceptr p) { return reinterpret_cast<void*>((uintptr_t) p); }
+
+struct Vmm {
+    bool ok = true;
+    static hipError_t device_get(CUdevice* d, int dev) { *d = dev; return hipSuccess; }
+    // vmm.hpp's own check: the device attribute, and STRATA_HIP_VMM=0
+    static hipError_t attribute(int* v, int, CUdevice) { *v = vmm_available() ? 1 : 0; return hipSuccess; }
+    static hipError_t granularity(size_t* g, const CUmemAllocationProp*, int) { *g = (size_t) vmm_granularity(); return hipSuccess; }
+    static hipError_t reserve(CUdeviceptr* va, size_t n, size_t align, CUdeviceptr, unsigned long long flags) {
+        void* p = nullptr;
+        const hipError_t e = hipMemAddressReserve(&p, n, align, nullptr, flags);
+        *va = (CUdeviceptr) (uintptr_t) p;
+        return e;
+    }
+    static hipError_t address_free(CUdeviceptr va, size_t n) { return hipMemAddressFree(at(va), n); }
+    static hipError_t create(CUmemGenericAllocationHandle* h, size_t n, const CUmemAllocationProp* p, unsigned long long f) {
+        return hipMemCreate(h, n, p, f);
+    }
+    static hipError_t release(CUmemGenericAllocationHandle h) { return hipMemRelease(h); }
+    static hipError_t map(CUdeviceptr va, size_t n, size_t off, CUmemGenericAllocationHandle h, unsigned long long f) {
+        return hipMemMap(at(va), n, off, h, f);
+    }
+    static hipError_t unmap(CUdeviceptr va, size_t n) { return hipMemUnmap(at(va), n); }
+    static hipError_t set_access(CUdeviceptr va, size_t n, const CUmemAccessDesc* d, size_t c) {
+        return hipMemSetAccess(at(va), n, d, c);
+    }
+};
+
+const Vmm& vmm() { static const Vmm v; return v; }
+
+CUmemAllocationProp device_prop(int dev) {
+    CUmemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.requestedHandleType = hipMemHandleTypeNone;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    return prop;
+}
+}  // namespace
+#elif !defined(STRATA_EC_NO_VMM)
 namespace {
 struct Vmm {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -376,7 +436,11 @@ CUmemAllocationProp device_prop(int dev) {
     prop.location.id = dev;
     return prop;
 }
+}  // namespace
+#endif
 
+#if !defined(STRATA_EC_NO_VMM)
+namespace {
 // one segment: a physical allocation mapped at `va`, readable and writable by this device
 bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned long long& handle) {
     const CUmemAllocationProp prop = device_prop(dev);
@@ -415,7 +479,7 @@ static bool segmented_supported() {
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
+    err = "ExpertCache: --vram-elastic (a segmented expert cache) needs CUDA, or HIP with ROCm 6 or later (CUDA-only in this build)";
     return false;
 #else
     const Vmm& v = vmm();

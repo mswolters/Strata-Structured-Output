@@ -14,8 +14,9 @@ them again when more is free. Nothing resizes on its own. Only the expert cache 
 MTP head, the CUDA context and the prompt buffers stay, so Strata never gives back "everything".
 
 The engine switches the feature off at start, with one line in its log (`--vram-elastic is off: ...`), when it is not
-a `--serve` engine, with helper caches on other GPUs (`--peer-device`, an expert-profile tier), with a segment below 64 MiB, and on HIP
-(NVIDIA only). If the driver offers no virtual memory management the cache is one block and the engine starts all the same
+a `--serve` engine, with helper caches on other GPUs (`--peer-device`, an expert-profile tier), or with a segment below 64 MiB.
+On AMD it needs ROCm 6 or later on a card with virtual memory management (`STRATA_HIP_VMM=0` turns it off); run so far on one card, an
+RX 9070 XT on Linux. If the driver offers no virtual memory management the cache is one block and the engine starts all the same
 (`--vram-elastic is off: the driver or this GPU offers no virtual memory management`) **(code; not run on such a driver)**.
 Without the flag nothing changes: the same answers as without it. Across a `--layer-split` each card keeps its own segmented cache, so by default one call keeps the reserve on every card at once; pass a `"device"` to free just that CUDA device and leave the others with their full expert cache.
 
@@ -64,7 +65,7 @@ Content-Type: application/json          (anything else: 415)
 
 ## When the engine says no (400, engine stays up)
 
-- `VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)`.
+- `VRAM needs an engine started with --vram-elastic (a GPU with virtual memory management, --serve)`.
 - `VRAM: not with the resident low-RAM mode` and `VRAM: not with --peer-device`.
 - `VRAM: not while batch slots are decoding` (with `--parallel`/`--batch`; the server also takes the engine's control
   lock first, so a prompt that is being admitted finishes before the resize).
